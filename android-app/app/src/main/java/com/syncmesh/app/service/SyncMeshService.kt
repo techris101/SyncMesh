@@ -26,11 +26,13 @@ import androidx.core.content.IntentCompat
 import com.syncmesh.app.R
 import com.syncmesh.app.audio.AudioSourceStreamer
 import com.syncmesh.app.audio.SyncAudioPlayer
+import com.syncmesh.app.calibration.RoomCalibrator
 import com.syncmesh.app.network.ClockSync
 import com.syncmesh.app.network.FollowerClient
 import com.syncmesh.app.network.LeaderServer
 import com.syncmesh.app.protocol.AppMode
 import com.syncmesh.app.protocol.CONTROL_PORT
+import com.syncmesh.app.protocol.CalibrationResult
 import com.syncmesh.app.protocol.ChannelMode
 import com.syncmesh.app.protocol.CustomPreset
 import com.syncmesh.app.protocol.DiscoveredLeader
@@ -38,6 +40,9 @@ import com.syncmesh.app.protocol.DspConfig
 import com.syncmesh.app.protocol.LeadSourceType
 import com.syncmesh.app.protocol.NodeUiState
 import com.syncmesh.app.protocol.SyncMeshPresets
+import com.syncmesh.app.protocol.VolumeHealth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -49,9 +54,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 data class SyncMeshState(
     val mode: AppMode = AppMode.IDLE,
@@ -81,6 +90,13 @@ data class SyncMeshState(
     val silenceFrames: Long = 0L,
     val rmsL: Float = 0f,
     val rmsR: Float = 0f,
+    val masterVolume: Float = 1.0f,
+    val masterBassDb: Float = 0f,
+    val masterTrebleDb: Float = 0f,
+    val calibrating: Boolean = false,
+    val calibrationProgress: Float = 0f,
+    val calibrationStepLabel: String = "",
+    val calibrationResult: CalibrationResult? = null,
     val statusMessage: String = "Ready"
 )
 
@@ -117,11 +133,27 @@ object SyncMeshController {
     private var activeProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var telemetryJob: Job? = null
+    private var calibrationJob: Job? = null
+
+    private val roomCalibrator = RoomCalibrator()
+    private val pendingCalAckLock = Any()
+    private var pendingAckNodeId: String? = null
+    private var pendingAckDeferred: CompletableDeferred<Long>? = null
+    private val appliedRoomEqOffsets = ConcurrentHashMap<String, List<Float>>()
 
     // Leader local node settings
     @Volatile private var leaderDelayMs: Int = 0
     @Volatile private var leaderVolume: Float = 1.0f
+    @Volatile private var leaderCalibrationTrim: Float = 1.0f
+    @Volatile private var leaderVolumeHealth: VolumeHealth = VolumeHealth.OK
+    @Volatile private var leaderCalibrationNote: String = ""
+    @Volatile private var leaderBaseDsp: DspConfig = DspConfig()
     @Volatile private var leaderDsp: DspConfig = DspConfig()
+
+    // Master unified control state
+    @Volatile private var masterVolumeValue: Float = 1.0f
+    @Volatile private var masterBassValue: Float = 0f
+    @Volatile private var masterTrebleValue: Float = 0f
 
     // Remembered non-projection source so disabling system audio restores cleanly
     @Volatile private var lastFileUri: Uri? = null
@@ -138,6 +170,9 @@ object SyncMeshController {
             val localIp = detectLocalIpv4()
             val devName = _state.value.deviceName
 
+            leaderDsp = applyMasterToneTilt(leaderBaseDsp, masterBassValue, masterTrebleValue)
+            leaderVolume = (masterVolumeValue * leaderCalibrationTrim).coerceIn(0f, 1f)
+
             val player = SyncAudioPlayer(clockOffsetProvider = { 0.0 }).apply {
                 setDelayMs(leaderDelayMs)
                 setVolume(leaderVolume)
@@ -151,9 +186,20 @@ object SyncMeshController {
                 leaderName = devName,
                 initialPlayingProvider = { _state.value.isPlaying },
                 initialFollowerDspProvider = { idx -> computeFollowerDspForActivePreset(idx) },
+                initialFollowerVolumeProvider = { masterVolumeValue },
+                dspTiltApplier = { base -> applyMasterToneTilt(base, masterBassValue, masterTrebleValue) },
                 onFollowersChanged = { refreshLeaderNodes() },
                 onError = { err -> _state.update { it.copy(statusMessage = err) } }
             ).apply {
+                calibrateAckListener = { nodeId, _, leaderEstMs, _ ->
+                    synchronized(pendingCalAckLock) {
+                        if (pendingAckNodeId == nodeId) {
+                            pendingAckDeferred?.complete(leaderEstMs)
+                            pendingAckDeferred = null
+                            pendingAckNodeId = null
+                        }
+                    }
+                }
                 start()
             }
             leaderServer = server
@@ -360,6 +406,9 @@ object SyncMeshController {
                     silenceFrames = 0L,
                     rmsL = 0f,
                     rmsR = 0f,
+                    calibrating = false,
+                    calibrationProgress = 0f,
+                    calibrationStepLabel = "",
                     statusMessage = "Stopped"
                 )
             }
@@ -545,12 +594,14 @@ object SyncMeshController {
                     _state.update { it.copy(followDsp = norm) }
                 }
                 nodeId == LEADER_NODE_ID -> {
+                    leaderBaseDsp = stripMasterToneTilt(norm, masterBassValue, masterTrebleValue)
                     leaderDsp = norm
                     localPlayer?.setDsp(norm)
                     refreshLeaderNodes()
                 }
                 else -> {
-                    leaderServer?.updateDsp(nodeId, norm)
+                    val unTilted = stripMasterToneTilt(norm, masterBassValue, masterTrebleValue)
+                    leaderServer?.updateDsp(nodeId, effectiveDsp = norm, baseDsp = unTilted)
                 }
             }
         }
@@ -586,15 +637,294 @@ object SyncMeshController {
                 }
                 nodeId == LEADER_NODE_ID -> {
                     leaderVolume = clamped
+                    leaderCalibrationTrim = if (masterVolumeValue > 0.05f) {
+                        (clamped / masterVolumeValue).coerceIn(0f, 1f)
+                    } else {
+                        clamped
+                    }
                     localPlayer?.setVolume(clamped)
                     refreshLeaderNodes()
                 }
                 else -> {
-                    leaderServer?.updateVolume(nodeId, clamped)
+                    leaderServer?.updateVolume(nodeId, clamped, masterVolumeValue)
                 }
             }
         }
     }
+
+    fun setMasterVolume(volume: Float) {
+        val master = volume.coerceIn(0f, 1f)
+        synchronized(engineLock) {
+            masterVolumeValue = master
+            if (_state.value.mode == AppMode.LEAD) {
+                leaderVolume = (master * leaderCalibrationTrim).coerceIn(0f, 1f)
+                localPlayer?.setVolume(leaderVolume)
+                leaderServer?.applyMasterVolume(master)
+                _state.update { it.copy(masterVolume = master) }
+                refreshLeaderNodes()
+            } else {
+                _state.update { it.copy(masterVolume = master) }
+            }
+        }
+    }
+
+    fun adjustMasterVolumeBy(delta: Float) {
+        val next = (masterVolumeValue + delta).coerceIn(0f, 1f)
+        val snapped = (next * 100f).roundToInt() / 100f
+        setMasterVolume(snapped)
+    }
+
+    fun setMasterTone(bassDb: Float, trebleDb: Float) {
+        val bass = (bassDb.coerceIn(-6f, 6f) * 2f).roundToInt() / 2f
+        val treble = (trebleDb.coerceIn(-6f, 6f) * 2f).roundToInt() / 2f
+        synchronized(engineLock) {
+            masterBassValue = bass
+            masterTrebleValue = treble
+            _state.update {
+                it.copy(
+                    masterBassDb = bass,
+                    masterTrebleDb = treble
+                )
+            }
+            if (_state.value.mode == AppMode.LEAD) {
+                leaderDsp = applyMasterToneTilt(leaderBaseDsp, bass, treble)
+                localPlayer?.setDsp(leaderDsp)
+                leaderServer?.applyMasterToneToAllFollowers()
+                refreshLeaderNodes()
+            }
+        }
+    }
+
+    fun startRoomCalibration(context: Context) {
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        if (_state.value.mode != AppMode.LEAD) return
+        if (_state.value.calibrating) return
+
+        val wasPlaying = _state.value.isPlaying
+
+        calibrationJob?.cancel()
+        calibrationJob = scope.launch {
+            try {
+                // Temporarily pause streaming so room acoustic measurement is clean
+                if (wasPlaying) {
+                    setPlaying(false)
+                }
+                _state.update {
+                    it.copy(
+                        calibrating = true,
+                        calibrationProgress = 0.02f,
+                        calibrationStepLabel = "Preparing acoustic room probe...",
+                        statusMessage = "Auto-Calibrating Room..."
+                    )
+                }
+
+                val server = leaderServer
+                val player = localPlayer
+                if (player == null) {
+                    _state.update {
+                        it.copy(
+                            calibrating = false,
+                            calibrationProgress = 0f,
+                            calibrationStepLabel = "",
+                            calibrationResult = CalibrationResult(
+                                success = false,
+                                summary = "Audio engine is not active."
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                val followerTargets = server?.getFollowerNodes().orEmpty().map { node ->
+                    RoomCalibrator.FollowerProbeTarget(
+                        id = node.id,
+                        name = node.name,
+                        rttMs = node.rttMs,
+                        currentDsp = node.dsp
+                    )
+                }
+
+                val leaderName = _state.value.deviceName
+                val output = roomCalibrator.calibrate(
+                    context = appCtx,
+                    leaderNodeId = LEADER_NODE_ID,
+                    leaderName = leaderName,
+                    followers = followerTargets,
+                    playLeaderPcm = { pcm -> player.playCalibrationPcm(pcm) },
+                    stopLeaderAudio = { player.stopCalibrationAudio() },
+                    sendFollowerCalibrate = { nodeId, json ->
+                        synchronized(pendingCalAckLock) {
+                            pendingAckNodeId = nodeId
+                            pendingAckDeferred = CompletableDeferred()
+                        }
+                        server?.sendCalibrate(nodeId, json) == true
+                    },
+                    awaitFollowerAck = { nodeId, _, timeoutMs ->
+                        val def = synchronized(pendingCalAckLock) {
+                            if (pendingAckNodeId == nodeId) pendingAckDeferred else null
+                        }
+                        if (def != null) {
+                            withTimeoutOrNull(timeoutMs) { def.await() }
+                        } else {
+                            null
+                        }
+                    },
+                    onProgress = { progress, step ->
+                        _state.update {
+                            it.copy(
+                                calibrationProgress = progress.coerceIn(0f, 1f),
+                                calibrationStepLabel = step
+                            )
+                        }
+                    }
+                )
+
+                // Apply calibration results across Leader and all measured Followers
+                synchronized(engineLock) {
+                    if (output.result.success && _state.value.mode == AppMode.LEAD) {
+                        val leaderOutcome = output.outcomes[LEADER_NODE_ID]
+                        if (leaderOutcome != null) {
+                            val prevOffsets = appliedRoomEqOffsets[LEADER_NODE_ID]
+                            val newBase = applyRoomEqOffsets(leaderBaseDsp, prevOffsets, leaderOutcome.roomEqOffsetsDb)
+                            appliedRoomEqOffsets[LEADER_NODE_ID] = leaderOutcome.roomEqOffsetsDb
+
+                            leaderDelayMs = leaderOutcome.delayMs
+                            leaderCalibrationTrim = leaderOutcome.trim
+                            leaderVolume = (masterVolumeValue * leaderCalibrationTrim).coerceIn(0f, 1f)
+                            leaderVolumeHealth = leaderOutcome.health
+                            leaderCalibrationNote = leaderOutcome.note
+                            leaderBaseDsp = newBase
+                            leaderDsp = applyMasterToneTilt(newBase, masterBassValue, masterTrebleValue)
+
+                            localPlayer?.setDelayMs(leaderDelayMs)
+                            localPlayer?.setVolume(leaderVolume)
+                            localPlayer?.setDsp(leaderDsp)
+                        }
+
+                        for ((nodeId, outcome) in output.outcomes) {
+                            if (nodeId == LEADER_NODE_ID) continue
+                            val currentBase = leaderServer?.getFollowerBaseDsp(nodeId) ?: DspConfig()
+                            val prevOffsets = appliedRoomEqOffsets[nodeId]
+                            val newBase = applyRoomEqOffsets(currentBase, prevOffsets, outcome.roomEqOffsetsDb)
+                            appliedRoomEqOffsets[nodeId] = outcome.roomEqOffsetsDb
+
+                            leaderServer?.updateCalibrationResult(
+                                nodeId = nodeId,
+                                delayMs = outcome.delayMs,
+                                trim = outcome.trim,
+                                masterVolume = masterVolumeValue,
+                                health = outcome.health,
+                                note = outcome.note,
+                                newBaseDsp = newBase
+                            )
+                        }
+                        refreshLeaderNodes()
+                    }
+                }
+
+                _state.update {
+                    it.copy(
+                        calibrating = false,
+                        calibrationProgress = 1f,
+                        calibrationStepLabel = "",
+                        calibrationResult = output.result,
+                        statusMessage = output.result.summary
+                    )
+                }
+
+                if (wasPlaying && _state.value.mode == AppMode.LEAD) {
+                    delay(200L)
+                    setPlaying(true)
+                }
+            } catch (_: CancellationException) {
+                localPlayer?.stopCalibrationAudio()
+                _state.update {
+                    it.copy(
+                        calibrating = false,
+                        calibrationProgress = 0f,
+                        calibrationStepLabel = "",
+                        statusMessage = "Room calibration cancelled"
+                    )
+                }
+            } finally {
+                synchronized(pendingCalAckLock) {
+                    pendingAckNodeId = null
+                    pendingAckDeferred = null
+                }
+            }
+        }
+    }
+
+    fun cancelRoomCalibration() {
+        calibrationJob?.cancel()
+        calibrationJob = null
+        localPlayer?.stopCalibrationAudio()
+        _state.update {
+            it.copy(
+                calibrating = false,
+                calibrationProgress = 0f,
+                calibrationStepLabel = ""
+            )
+        }
+    }
+
+    fun clearCalibrationAlert(nodeId: String) {
+        synchronized(engineLock) {
+            if (nodeId == LEADER_NODE_ID) {
+                leaderVolumeHealth = VolumeHealth.OK
+                leaderCalibrationNote = ""
+            } else {
+                leaderServer?.clearCalibrationAlert(nodeId)
+            }
+            _state.update { cur ->
+                val updatedResult = cur.calibrationResult?.let { res ->
+                    res.copy(alerts = res.alerts.filterNot { it.nodeId == nodeId })
+                }
+                cur.copy(calibrationResult = updatedResult)
+            }
+            refreshLeaderNodes()
+        }
+    }
+
+    private fun applyRoomEqOffsets(
+        base: DspConfig,
+        previousOffsets: List<Float>?,
+        newOffsets: List<Float>
+    ): DspConfig {
+        val gains = List(10) { i ->
+            val prev = previousOffsets?.getOrElse(i) { 0f } ?: 0f
+            val next = newOffsets.getOrElse(i) { 0f }
+            val raw = base.eqGainsDb.getOrElse(i) { 0f } - prev + next
+            raw.coerceIn(-12f, 12f)
+        }
+        return base.copy(eqGainsDb = gains).normalized()
+    }
+
+    private fun applyMasterToneTilt(base: DspConfig, bassDb: Float, trebleDb: Float): DspConfig {
+        if (abs(bassDb) < 0.05f && abs(trebleDb) < 0.05f) return base.normalized()
+        val tilted = List(10) { i ->
+            val g = base.eqGainsDb.getOrElse(i) { 0f } +
+                bassDb * MASTER_BASS_WEIGHTS[i] +
+                trebleDb * MASTER_TREBLE_WEIGHTS[i]
+            g.coerceIn(-12f, 12f)
+        }
+        return base.copy(eqGainsDb = tilted).normalized()
+    }
+
+    private fun stripMasterToneTilt(effective: DspConfig, bassDb: Float, trebleDb: Float): DspConfig {
+        if (abs(bassDb) < 0.05f && abs(trebleDb) < 0.05f) return effective.normalized()
+        val raw = List(10) { i ->
+            val g = effective.eqGainsDb.getOrElse(i) { 0f } -
+                bassDb * MASTER_BASS_WEIGHTS[i] -
+                trebleDb * MASTER_TREBLE_WEIGHTS[i]
+            g.coerceIn(-12f, 12f)
+        }
+        return effective.copy(eqGainsDb = raw).normalized()
+    }
+
+    private val MASTER_BASS_WEIGHTS = floatArrayOf(1.0f, 1.0f, 0.8f, 0.4f, 0f, 0f, 0f, 0f, 0f, 0f)
+    private val MASTER_TREBLE_WEIGHTS = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0.35f, 0.75f, 1.0f, 1.0f)
 
     fun applyPreset(
         presetId: String,
@@ -670,8 +1000,10 @@ object SyncMeshController {
 
             when (cur.mode) {
                 AppMode.LEAD, AppMode.IDLE -> {
-                    leaderDsp = resolvedLeaderDsp
-                    localPlayer?.setDsp(resolvedLeaderDsp)
+                    appliedRoomEqOffsets.clear()
+                    leaderBaseDsp = resolvedLeaderDsp
+                    leaderDsp = applyMasterToneTilt(resolvedLeaderDsp, masterBassValue, masterTrebleValue)
+                    localPlayer?.setDsp(leaderDsp)
                     leaderServer?.applyDspToAllFollowers(followerDspForIndex)
                     refreshLeaderNodes()
                 }
@@ -698,7 +1030,7 @@ object SyncMeshController {
             }
             val preset = CustomPreset(
                 name = cleanName,
-                leaderDsp = leaderDsp.normalized(),
+                leaderDsp = leaderBaseDsp.normalized(),
                 followerDsp = currentFollowerDsp.normalized()
             )
             val updated = _state.value.customPresets
@@ -813,7 +1145,10 @@ object SyncMeshController {
             dsp = leaderDsp,
             rttMs = 0f,
             rmsL = player?.rmsL ?: 0f,
-            rmsR = player?.rmsR ?: 0f
+            rmsR = player?.rmsR ?: 0f,
+            volumeHealth = leaderVolumeHealth,
+            calibrationTrim = leaderCalibrationTrim,
+            calibrationNote = leaderCalibrationNote
         )
         val followerNodes = leaderServer?.getFollowerNodes().orEmpty()
         _state.update { it.copy(nodes = listOf(leaderNode) + followerNodes) }
@@ -854,7 +1189,10 @@ object SyncMeshController {
                         dsp = leaderDsp,
                         rttMs = 0f,
                         rmsL = newRmsL,
-                        rmsR = newRmsR
+                        rmsR = newRmsR,
+                        volumeHealth = leaderVolumeHealth,
+                        calibrationTrim = leaderCalibrationTrim,
+                        calibrationNote = leaderCalibrationNote
                     )
                     _state.update {
                         it.copy(
@@ -906,6 +1244,9 @@ object SyncMeshController {
     }
 
     private fun stopEnginesLocked() {
+        calibrationJob?.cancel()
+        calibrationJob = null
+
         telemetryJob?.cancel()
         telemetryJob = null
 

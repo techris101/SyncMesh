@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -27,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import com.syncmesh.app.protocol.AppMode
+import com.syncmesh.app.protocol.LeadSourceType
 import com.syncmesh.app.ui.FollowScreen
 import com.syncmesh.app.ui.HomeScreen
 import com.syncmesh.app.ui.LeadScreen
@@ -74,15 +76,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var pendingRecordAudioAction: (() -> Unit)? = null
+    private var pendingRecordAudioDeniedMsg: String =
+        "RECORD_AUDIO permission is required for this feature."
+
     private val recordAudioPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val action = pendingRecordAudioAction
+        val deniedMsg = pendingRecordAudioDeniedMsg
+        pendingRecordAudioAction = null
         if (granted) {
-            launchMediaProjectionPrompt()
+            action?.invoke()
         } else {
-            viewModel.showBannerMessage(
-                "RECORD_AUDIO permission is required to capture Android system audio."
-            )
+            viewModel.showBannerMessage(deniedMsg)
         }
     }
 
@@ -106,6 +113,7 @@ class MainActivity : ComponentActivity() {
                     onStopAll = { viewModel.stopAll(applicationContext) },
                     onPickLocalFile = { openAudioDocumentLauncher.launch(arrayOf("audio/*")) },
                     onRequestSystemAudio = { requestSystemAudioCapture() },
+                    onRequestRoomCalibration = { requestRoomCalibration() },
                     onSaveCustomPreset = { name ->
                         viewModel.saveCustomPreset(applicationContext, name)
                     },
@@ -115,6 +123,26 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val currentState = viewModel.uiState.value
+        if (currentState.mode == AppMode.LEAD &&
+            currentState.leadSourceType != LeadSourceType.SYSTEM_AUDIO &&
+            !currentState.calibrating
+        ) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP -> {
+                    viewModel.adjustMasterVolumeBy(0.05f)
+                    return true
+                }
+                KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                    viewModel.adjustMasterVolumeBy(-0.05f)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -137,6 +165,24 @@ class MainActivity : ComponentActivity() {
         if (hasRecordAudio) {
             launchMediaProjectionPrompt()
         } else {
+            pendingRecordAudioAction = { launchMediaProjectionPrompt() }
+            pendingRecordAudioDeniedMsg =
+                "RECORD_AUDIO permission is required to capture Android system audio."
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun requestRoomCalibration() {
+        val hasRecordAudio = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasRecordAudio) {
+            viewModel.startRoomCalibration(applicationContext)
+        } else {
+            pendingRecordAudioAction = { viewModel.startRoomCalibration(applicationContext) }
+            pendingRecordAudioDeniedMsg =
+                "Microphone permission is required for Auto-Calibrate Room."
             recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -175,6 +221,7 @@ private fun SyncMeshRoot(
     onStopAll: () -> Unit,
     onPickLocalFile: () -> Unit,
     onRequestSystemAudio: () -> Unit,
+    onRequestRoomCalibration: () -> Unit,
     onSaveCustomPreset: (String) -> Unit,
     onDeleteCustomPreset: (String) -> Unit
 ) {
@@ -215,7 +262,12 @@ private fun SyncMeshRoot(
                     onDeleteCustomPreset = onDeleteCustomPreset,
                     onUpdateNodeDsp = viewModel::updateNodeDsp,
                     onUpdateNodeDelay = viewModel::updateNodeDelay,
-                    onUpdateNodeVolume = viewModel::updateNodeVolume
+                    onUpdateNodeVolume = viewModel::updateNodeVolume,
+                    onSetMasterVolume = viewModel::setMasterVolume,
+                    onSetMasterTone = viewModel::setMasterTone,
+                    onRequestRoomCalibration = onRequestRoomCalibration,
+                    onCancelRoomCalibration = viewModel::cancelRoomCalibration,
+                    onClearCalibrationAlert = viewModel::clearCalibrationAlert
                 )
 
                 AppMode.FOLLOW -> FollowScreen(

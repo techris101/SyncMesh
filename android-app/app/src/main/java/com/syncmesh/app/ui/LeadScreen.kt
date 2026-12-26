@@ -1,6 +1,7 @@
 package com.syncmesh.app.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,9 +26,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Laptop
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
@@ -37,6 +41,7 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SpeakerGroup
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -44,6 +49,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -65,19 +71,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.syncmesh.app.protocol.CalibrationResult
 import com.syncmesh.app.protocol.ChannelMode
 import com.syncmesh.app.protocol.CustomPreset
 import com.syncmesh.app.protocol.DspConfig
 import com.syncmesh.app.protocol.LeadSourceType
+import com.syncmesh.app.protocol.NodeCalibrationAlert
 import com.syncmesh.app.protocol.NodeUiState
 import com.syncmesh.app.protocol.SyncMeshPresets
+import com.syncmesh.app.protocol.VolumeHealth
 import com.syncmesh.app.service.SyncMeshState
 import com.syncmesh.app.ui.theme.SyncMeshColors
 import java.util.Locale
@@ -106,6 +117,11 @@ fun LeadScreen(
     onUpdateNodeDsp: (String, DspConfig) -> Unit,
     onUpdateNodeDelay: (String, Int) -> Unit,
     onUpdateNodeVolume: (String, Float) -> Unit,
+    onSetMasterVolume: (Float) -> Unit = {},
+    onSetMasterTone: (bassDb: Float, trebleDb: Float) -> Unit = { _, _ -> },
+    onRequestRoomCalibration: () -> Unit = {},
+    onCancelRoomCalibration: () -> Unit = {},
+    onClearCalibrationAlert: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var showSavePresetDialog by remember { mutableStateOf(false) }
@@ -273,7 +289,33 @@ fun LeadScreen(
                 )
             }
 
-            // 2. One-Tap Room Presets Card
+            // 2. Master Unified System Control (Volume + Bass/Treble Tone Tilt)
+            item(key = "master_control") {
+                MasterSystemControlCard(
+                    masterVolume = state.masterVolume,
+                    masterBassDb = state.masterBassDb,
+                    masterTrebleDb = state.masterTrebleDb,
+                    isSystemAudioMode = state.leadSourceType == LeadSourceType.SYSTEM_AUDIO,
+                    speakerCount = state.nodes.size,
+                    onSetMasterVolume = onSetMasterVolume,
+                    onSetMasterTone = onSetMasterTone
+                )
+            }
+
+            // 3. One-Tap Auto-Calibrate Room (Phone Mic Acoustic Engine)
+            item(key = "auto_calibrate") {
+                AutoCalibrateRoomCard(
+                    calibrating = state.calibrating,
+                    progress = state.calibrationProgress,
+                    stepLabel = state.calibrationStepLabel,
+                    result = state.calibrationResult,
+                    onStartCalibration = onRequestRoomCalibration,
+                    onCancelCalibration = onCancelRoomCalibration,
+                    onClearAlert = onClearCalibrationAlert
+                )
+            }
+
+            // 4. One-Tap Room Presets Card
             item(key = "presets") {
                 RoomPresetsCard(
                     activePresetId = state.activePresetId,
@@ -589,6 +631,466 @@ private fun SourceOptionChip(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun MasterSystemControlCard(
+    masterVolume: Float,
+    masterBassDb: Float,
+    masterTrebleDb: Float,
+    isSystemAudioMode: Boolean,
+    speakerCount: Int,
+    onSetMasterVolume: (Float) -> Unit,
+    onSetMasterTone: (bassDb: Float, trebleDb: Float) -> Unit
+) {
+    val hasToneTilt = abs(masterBassDb) >= 0.25f || abs(masterTrebleDb) >= 0.25f
+    StudioCard(borderColor = SyncMeshColors.CyanPrimary.copy(alpha = 0.35f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.GraphicEq,
+                    contentDescription = null,
+                    tint = SyncMeshColors.CyanPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = "MASTER SYSTEM CONTROL",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SyncMeshColors.TextMuted
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = SyncMeshColors.CyanContainer
+            ) {
+                Text(
+                    text = if (speakerCount > 1) "ALL $speakerCount SPKS" else "UNIFIED",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 10.sp,
+                    color = SyncMeshColors.CyanPrimary,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        // Master System Volume Slider
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = "Master Volume",
+                        tint = SyncMeshColors.EmeraldSynced,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Text(
+                        text = "Master System Volume",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = SyncMeshColors.TextPrimary
+                    )
+                }
+                Text(
+                    text = "${(masterVolume * 100f).roundToInt()}%",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = SyncMeshColors.EmeraldSynced
+                )
+            }
+            Slider(
+                value = masterVolume.coerceIn(0f, 1f),
+                onValueChange = { v -> onSetMasterVolume((v * 100f).roundToInt() / 100f) },
+                valueRange = 0f..1f,
+                colors = studioSliderColors(SyncMeshColors.EmeraldSynced)
+            )
+            Text(
+                text = if (isSystemAudioMode) {
+                    "Scales all calibrated speakers proportionally"
+                } else {
+                    "Hardware Vol ± buttons control all speakers"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = SyncMeshColors.TextMuted
+            )
+        }
+
+        StudioHairline()
+
+        // Unified Master Bass & Treble Tone Tilt
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "MASTER TONE TILT",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = SyncMeshColors.TextMuted
+                )
+                if (hasToneTilt) {
+                    TextButton(
+                        onClick = { onSetMasterTone(0f, 0f) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Flat",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SyncMeshColors.CyanPrimary
+                        )
+                    }
+                }
+            }
+
+            // Master Bass (-6..+6 dB)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Bass",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SyncMeshColors.TextSecondary,
+                    modifier = Modifier.width(46.dp)
+                )
+                Slider(
+                    value = masterBassDb.coerceIn(-6f, 6f),
+                    onValueChange = { v ->
+                        val snapped = (v * 2f).roundToInt() / 2f
+                        onSetMasterTone(snapped, masterTrebleDb)
+                    },
+                    valueRange = -6f..6f,
+                    colors = studioSliderColors(
+                        if (abs(masterBassDb) >= 0.25f) SyncMeshColors.CyanPrimary else SyncMeshColors.TextSecondary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                )
+                Text(
+                    text = formatSignedDb(masterBassDb),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    color = if (abs(masterBassDb) >= 0.25f) SyncMeshColors.CyanPrimary else SyncMeshColors.TextSecondary,
+                    modifier = Modifier.width(56.dp)
+                )
+            }
+
+            // Master Treble (-6..+6 dB)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Treble",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = SyncMeshColors.TextSecondary,
+                    modifier = Modifier.width(46.dp)
+                )
+                Slider(
+                    value = masterTrebleDb.coerceIn(-6f, 6f),
+                    onValueChange = { v ->
+                        val snapped = (v * 2f).roundToInt() / 2f
+                        onSetMasterTone(masterBassDb, snapped)
+                    },
+                    valueRange = -6f..6f,
+                    colors = studioSliderColors(
+                        if (abs(masterTrebleDb) >= 0.25f) SyncMeshColors.AmberSecondary else SyncMeshColors.TextSecondary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                )
+                Text(
+                    text = formatSignedDb(masterTrebleDb),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    color = if (abs(masterTrebleDb) >= 0.25f) SyncMeshColors.AmberSecondary else SyncMeshColors.TextSecondary,
+                    modifier = Modifier.width(56.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoCalibrateRoomCard(
+    calibrating: Boolean,
+    progress: Float,
+    stepLabel: String,
+    result: CalibrationResult?,
+    onStartCalibration: () -> Unit,
+    onCancelCalibration: () -> Unit,
+    onClearAlert: (String) -> Unit
+) {
+    val hasAlerts = !result?.alerts.isNullOrEmpty()
+    val cardBorder = when {
+        hasAlerts -> SyncMeshColors.RoseAlert.copy(alpha = 0.75f)
+        calibrating -> SyncMeshColors.CyanPrimary.copy(alpha = 0.7f)
+        result?.success == true -> SyncMeshColors.EmeraldSynced.copy(alpha = 0.45f)
+        else -> SyncMeshColors.StudioBorder
+    }
+
+    StudioCard(borderColor = cardBorder) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = if (hasAlerts) SyncMeshColors.RoseAlert else SyncMeshColors.CyanPrimary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column {
+                    Text(
+                        text = "AUTO-CALIBRATE ROOM",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = SyncMeshColors.TextMuted
+                    )
+                    Text(
+                        text = "Phone mic syncs Bluetooth delay, volume & room EQ",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SyncMeshColors.TextSecondary
+                    )
+                }
+            }
+        }
+
+        if (calibrating) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = SyncMeshColors.CyanPrimary,
+                    trackColor = SyncMeshColors.StudioSurfaceElevated
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stepLabel.ifBlank { "Measuring room acoustics..." },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SyncMeshColors.CyanPrimary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = onCancelCalibration,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SyncMeshColors.RoseAlert.copy(alpha = 0.7f)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SyncMeshColors.RoseAlert
+                        )
+                    }
+                }
+            }
+        } else {
+            Button(
+                onClick = onStartCalibration,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(13.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SyncMeshColors.CyanPrimary,
+                    contentColor = SyncMeshColors.OnCyanPrimary
+                ),
+                contentPadding = PaddingValues(vertical = 12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (result != null) "Re-Calibrate Room" else "Auto-Calibrate Room",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        if (result != null && !calibrating) {
+            val ok = result.success && result.alerts.isEmpty()
+            val chipBg = when {
+                !result.success -> SyncMeshColors.RoseContainer
+                ok -> SyncMeshColors.EmeraldContainer
+                else -> SyncMeshColors.AmberContainer
+            }
+            val chipFg = when {
+                !result.success -> SyncMeshColors.OnRoseContainer
+                ok -> SyncMeshColors.OnEmeraldContainer
+                else -> SyncMeshColors.OnAmberContainer
+            }
+            val chipIconColor = when {
+                !result.success -> SyncMeshColors.RoseAlert
+                ok -> SyncMeshColors.EmeraldSynced
+                else -> SyncMeshColors.AmberSecondary
+            }
+
+            Surface(
+                shape = RoundedCornerShape(11.dp),
+                color = chipBg,
+                border = BorderStroke(1.dp, chipIconColor.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = chipIconColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = result.summary,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = chipFg,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // Actionable RED Hardware Knob Alert Cards
+            result.alerts.forEach { alert ->
+                CalibrationRedAlertCard(
+                    alert = alert,
+                    onReCheck = onStartCalibration,
+                    onDismiss = { onClearAlert(alert.nodeId) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalibrationRedAlertCard(
+    alert: NodeCalibrationAlert,
+    onReCheck: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = SyncMeshColors.RoseContainer,
+        border = BorderStroke(1.3.dp, SyncMeshColors.RoseAlert)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Speaker Volume Alert",
+                    tint = SyncMeshColors.RoseAlert,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp)
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = if (alert.health == VolumeHealth.TOO_QUIET) {
+                            "SPEAKER KNOB TOO LOW"
+                        } else {
+                            "SPEAKER KNOB TOO HIGH"
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        color = SyncMeshColors.RoseAlert
+                    )
+                    Text(
+                        text = alert.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SyncMeshColors.OnRoseContainer
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(24.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Dismiss Alert",
+                        tint = SyncMeshColors.OnRoseContainer,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Button(
+                    onClick = onReCheck,
+                    shape = RoundedCornerShape(9.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SyncMeshColors.RoseAlert,
+                        contentColor = SyncMeshColors.TextPrimary
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Re-Check",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
         }
     }
 }
@@ -954,14 +1456,27 @@ private fun SpeakerNodeRowCard(
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val accent = if (node.isLeader) SyncMeshColors.CyanPrimary else SyncMeshColors.AmberSecondary
+    val hasVolumeAlert = node.volumeHealth != VolumeHealth.OK
+    val accent = when {
+        hasVolumeAlert -> SyncMeshColors.RoseAlert
+        node.isLeader -> SyncMeshColors.CyanPrimary
+        else -> SyncMeshColors.AmberSecondary
+    }
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
-        color = if (selected) SyncMeshColors.StudioSurfaceElevated else SyncMeshColors.StudioCardInset,
+        color = when {
+            hasVolumeAlert -> SyncMeshColors.RoseContainer.copy(alpha = 0.45f)
+            selected -> SyncMeshColors.StudioSurfaceElevated
+            else -> SyncMeshColors.StudioCardInset
+        },
         border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) accent else SyncMeshColors.StudioBorder
+            width = if (hasVolumeAlert || selected) 1.5.dp else 1.dp,
+            color = when {
+                hasVolumeAlert -> SyncMeshColors.RoseAlert
+                selected -> accent
+                else -> SyncMeshColors.StudioBorder
+            }
         )
     ) {
         Column(
@@ -1064,7 +1579,11 @@ private fun SpeakerNodeRowCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 MiniStatPill(label = "DLY", value = formatDelayMs(node.delayMs))
-                MiniStatPill(label = "VOL", value = "${(node.volume * 100f).roundToInt()}%")
+                MiniStatPill(
+                    label = "VOL",
+                    value = "${(node.volume * 100f).roundToInt()}%",
+                    highlight = if (hasVolumeAlert) SyncMeshColors.RoseAlert else SyncMeshColors.TextPrimary
+                )
                 if (node.dsp.hpHz > 0f) {
                     MiniStatPill(label = "HP", value = "${node.dsp.hpHz.roundToInt()}Hz")
                 }
@@ -1073,6 +1592,34 @@ private fun SpeakerNodeRowCard(
                 }
                 if (node.dsp.invertPhase) {
                     MiniStatPill(label = "Ø", value = "180°", highlight = SyncMeshColors.AmberSecondary)
+                }
+            }
+
+            if (hasVolumeAlert && node.calibrationNote.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SyncMeshColors.RoseContainer)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = SyncMeshColors.RoseAlert,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = node.calibrationNote,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        color = SyncMeshColors.OnRoseContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -1331,7 +1878,14 @@ private fun LiveDspInspectorCard(
             }
         }
 
-        // 5. Volume Slider (0%..100%)
+        // 5. Volume Slider (0%..100%) with RED target marker & hardware knob alert when unbalanced
+        val hasVolumeAlert = node.volumeHealth != VolumeHealth.OK
+        val volColor = if (hasVolumeAlert) SyncMeshColors.RoseAlert else SyncMeshColors.EmeraldSynced
+        val targetMarkerFrac = when (node.volumeHealth) {
+            VolumeHealth.TOO_QUIET -> 0.85f
+            VolumeHealth.TOO_LOUD -> 0.45f
+            VolumeHealth.OK -> null
+        }
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1343,15 +1897,15 @@ private fun LiveDspInspectorCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        imageVector = if (hasVolumeAlert) Icons.Rounded.Warning else Icons.AutoMirrored.Rounded.VolumeUp,
                         contentDescription = "Volume",
-                        tint = SyncMeshColors.TextSecondary,
+                        tint = if (hasVolumeAlert) SyncMeshColors.RoseAlert else SyncMeshColors.TextSecondary,
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
                         text = "Speaker Volume",
                         style = MaterialTheme.typography.titleSmall,
-                        color = SyncMeshColors.TextPrimary
+                        color = if (hasVolumeAlert) SyncMeshColors.RoseAlert else SyncMeshColors.TextPrimary
                     )
                 }
                 Text(
@@ -1359,15 +1913,62 @@ private fun LiveDspInspectorCard(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
-                    color = SyncMeshColors.EmeraldSynced
+                    color = volColor
                 )
             }
-            Slider(
-                value = node.volume.coerceIn(0f, 1f),
-                onValueChange = { onUpdateVolume(it) },
-                valueRange = 0f..1f,
-                colors = studioSliderColors(SyncMeshColors.EmeraldSynced)
-            )
+            Box(
+                modifier = Modifier.fillMaxWidth(),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Slider(
+                    value = node.volume.coerceIn(0f, 1f),
+                    onValueChange = { onUpdateVolume(it) },
+                    valueRange = 0f..1f,
+                    colors = studioSliderColors(volColor)
+                )
+                if (targetMarkerFrac != null) {
+                    Canvas(
+                        modifier = Modifier
+                            .matchParentSize()
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        val markerX = size.width * targetMarkerFrac
+                        val lineTop = size.height * 0.16f
+                        val lineBottom = size.height * 0.84f
+                        drawLine(
+                            color = SyncMeshColors.RoseAlert,
+                            start = Offset(markerX, lineTop),
+                            end = Offset(markerX, lineBottom),
+                            strokeWidth = 3.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+            if (hasVolumeAlert) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SyncMeshColors.RoseContainer,
+                    border = BorderStroke(1.dp, SyncMeshColors.RoseAlert.copy(alpha = 0.7f))
+                ) {
+                    Text(
+                        text = node.calibrationNote.ifBlank {
+                            if (node.volumeHealth == VolumeHealth.TOO_QUIET) {
+                                "▲ Raise physical speaker knob / PC volume"
+                            } else {
+                                "▼ Lower physical speaker knob / PC volume"
+                            }
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 10.5.sp,
+                        color = SyncMeshColors.OnRoseContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
+            }
         }
 
         StudioHairline()

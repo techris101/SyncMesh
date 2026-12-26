@@ -15,11 +15,13 @@ import numpy as np
 
 from .dsp import SyncMeshDsp
 from .protocol import (
+    BYTES_PER_STEREO_SAMPLE,
     CHANNELS,
     FRAME_BYTES,
     FRAME_MS,
     FRAME_SAMPLES,
     SAMPLE_RATE,
+    TX_FRAME_SAMPLES,
     DspConfig,
     clamp,
     now_ms,
@@ -29,7 +31,20 @@ from .protocol import (
 logger = logging.getLogger("syncmesh.audio_io")
 
 _SILENCE_FRAME = b"\x00" * FRAME_BYTES
-_MAX_QUEUE_FRAMES = 120  # 2.4 seconds safety ceiling
+_MAX_QUEUED_SAMPLES = SAMPLE_RATE * 3  # 3.0 seconds safety ceiling (works for 5ms & 20ms packets)
+_RING_CAPACITY = 16384  # ~341ms @ 48kHz stereo float32 (~131 KB RAM)
+
+# Micro-PLC 5ms (240-sample) raised-cosine fade-out / fade-in curves
+_PLC_SAMPLES = TX_FRAME_SAMPLES  # 240 samples = 5.0 ms @ 48 kHz
+_PLC_FADE_OUT = (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, _PLC_SAMPLES, dtype=np.float32))))[:, np.newaxis]
+_PLC_FADE_IN = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, _PLC_SAMPLES, dtype=np.float32))))[:, np.newaxis]
+
+# Adaptive PLL drift-control parameters
+_PLL_DEADBAND_MS = 8.0       # Bit-exact 1.0x playback inside ±8 ms
+_PLL_MAX_ERR_MS = 120.0      # Full proportional correction reached at 120 ms
+_PLL_MAX_RATE_DELTA = 0.004  # ±0.4% max rate bend (0.996x..1.004x, <0.07 semitones, inaudible)
+_HARD_RESYNC_ERR_MS = 150.0  # Smooth crossfade-resync only on large seek/reconnect
+_DRY_UNLOCK_SAMPLES = int(0.150 * SAMPLE_RATE)  # Unlock stream after 150 ms of empty queue
 
 # Ref-counted Windows 1ms multimedia timer so 20ms pacing loops avoid 15.6ms default jitter
 _TIMER_LOCK = threading.Lock()
@@ -167,11 +182,12 @@ def list_output_devices(reinit: bool = False) -> List[Dict[str, Any]]:
 
 
 class SyncAudioPlayer:
-    """Jitter-buffered, clock-synchronized 48kHz stereo PCM16 player with real-time Float32 DSP.
+    """Jitter-buffered, PLL clock-synchronized 48kHz stereo player with real-time Float32 DSP.
 
-    Supports both hardware playback via PortAudio (`sounddevice.RawOutputStream`) and headless
-    virtual sink playback (`virtual_sink(pcm_bytes, local_ms)`) using the exact same jitter buffer
-    and DSP chain for deterministic automated testing.
+    Uses a continuous 48kHz Float32 output ring buffer + continuous fractional-phase resampler so
+    any hardware callback size (128, 441, 448, 480, 512, 882, 960, 1024) and any sample rate
+    (44.1 / 48 / 96 kHz) renders smoothly with zero speed distortion, zero clicks, adaptive
+    inaudible PLL drift correction, and 5ms cosine micro-PLC on Wi-Fi packet loss.
     """
 
     def __init__(
@@ -187,34 +203,51 @@ class SyncAudioPlayer:
         self._device_id: Optional[int] = device_id
         self._virtual_sink = virtual_sink
 
-        self._state_lock = threading.Lock()
-        self._queue_lock = threading.Lock()
+        # Strict lock hierarchy: _stream_op_lock -> _render_lock -> _queue_lock -> _state_lock; _cal_lock is leaf
         self._stream_op_lock = threading.Lock()
+        self._render_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._cal_lock = threading.Lock()
 
         self._delay_ms: float = clamp(float(delay_ms), -300.0, 300.0)
         self._clock_offset_ms: float = 0.0
         self._playing: bool = bool(playing)
-        self._in_stream: bool = False
 
         # Min-heap of (play_at_leader_ms, seq, pcm_bytes)
         self._heap: List[Tuple[int, int, bytes]] = []
+        self._queued_samples: int = 0
+
+        # Continuous 48 kHz Float32 output ring buffer & fractional-phase resampler state
+        self._ring_buf = np.zeros((_RING_CAPACITY, CHANNELS), dtype=np.float32)
+        self._ring_head: int = 0
+        self._ring_tail: int = 0
+        self._ring_head_leader_ms: float = 0.0
+        self._resample_phase: float = 0.0
+        self._stream_locked: bool = False
+        self._in_plc: bool = False
+        self._plc_dry_samples: int = 0
+        self._last_audio_tail = np.zeros((_PLC_SAMPLES, CHANNELS), dtype=np.float32)
+        self._err_ema_ms: float = 0.0
+        self._pll_rate: float = 1.0
+
+        # Dedicated acoustic calibration buffer (bypasses jitter buffer & EQ, keeps HW resampler + volume)
+        self._cal_buf: Optional[np.ndarray] = None
+        self._cal_pos: int = 0
+        self._cal_phase: float = 0.0
 
         # Telemetry counters
         self._rx_packets: int = 0
         self._played_frames: int = 0
         self._dropped_late: int = 0
         self._silence_frames: int = 0
+        self._plc_frames: int = 0
 
         # Output transport state
         self._running: bool = False
         self._stream: Any = None
         self._stream_error: Optional[str] = None
         self._hw_samplerate: int = SAMPLE_RATE
-        self._hw_blocksize: int = FRAME_SAMPLES
-        self._resample_prev: Optional[np.ndarray] = None
-        self._resample_i0: Optional[np.ndarray] = None
-        self._resample_i1: Optional[np.ndarray] = None
-        self._resample_frac: Optional[np.ndarray] = None
         self._virtual_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -240,6 +273,10 @@ class SyncAudioPlayer:
     @property
     def stream_error(self) -> Optional[str]:
         return self._stream_error
+
+    @property
+    def hw_samplerate(self) -> int:
+        return self._hw_samplerate
 
     def start(self) -> None:
         with self._stream_op_lock:
@@ -271,29 +308,8 @@ class SyncAudioPlayer:
         if vthread is not None and vthread.is_alive():
             vthread.join(timeout=1.0)
 
+        self.clear_calibration()
         self.flush()
-
-    def _configure_output_resampler_locked(self, hw_sr: int, hw_blocksize: int) -> None:
-        self._hw_samplerate = int(hw_sr)
-        self._hw_blocksize = int(hw_blocksize)
-        self._resample_prev = np.zeros((1, CHANNELS), dtype=np.float32)
-        if self._hw_samplerate == SAMPLE_RATE and self._hw_blocksize == FRAME_SAMPLES:
-            self._resample_i0 = None
-            self._resample_i1 = None
-            self._resample_frac = None
-        else:
-            # Map output indices [0..hw_blocksize-1] onto padded [prev_last, cur_0..cur_959]
-            # where index 1.0 corresponds to cur_0 and index 960.0 corresponds to cur_959.
-            pos = 1.0 + np.arange(self._hw_blocksize, dtype=np.float64) * (
-                float(FRAME_SAMPLES) / float(self._hw_blocksize)
-            )
-            pos = np.clip(pos, 0.0, float(FRAME_SAMPLES))
-            i0 = np.floor(pos).astype(np.int32)
-            i1 = np.minimum(i0 + 1, FRAME_SAMPLES)
-            frac = (pos - i0).astype(np.float32)[:, np.newaxis]
-            self._resample_i0 = i0
-            self._resample_i1 = i1
-            self._resample_frac = frac
 
     def _open_hw_stream_locked(self) -> None:
         global _ACTIVE_HW_STREAMS
@@ -310,28 +326,30 @@ class SyncAudioPlayer:
             except Exception:
                 def_sr = None
 
-        # 1. Preferred: selected device at 48kHz (zero resampling)
+        # Prefer the device's native default rate when it is a standard rate (e.g. 44100 Hz for
+        # Bluetooth WASAPI headphones) so WASAPI opens immediately without extra resampling.
+        if def_sr is not None and def_sr in (44100, 48000, 88200, 96000) and def_sr != SAMPLE_RATE:
+            candidates.append((dev_id, def_sr))
         candidates.append((dev_id, SAMPLE_RATE))
-        # 2. Selected device at its native default_samplerate (e.g. 44100 Hz for BT WASAPI speakers)
-        if def_sr is not None and def_sr > 0 and def_sr != SAMPLE_RATE:
+        if def_sr is not None and def_sr > 0 and (dev_id, def_sr) not in candidates:
             candidates.append((dev_id, def_sr))
         if (dev_id, 44100) not in candidates:
             candidates.append((dev_id, 44100))
-        # 3. Fallback to system default device if selected device failed completely
+        # Fallback to system default device if selected device failed completely
         if dev_id is not None:
             candidates.append((None, SAMPLE_RATE))
             candidates.append((None, 44100))
 
         last_exc: Optional[Exception] = None
         for cand_dev, cand_sr in candidates:
-            blocksize = max(64, int(round(cand_sr * FRAME_MS / 1000.0)))
             try:
-                self._configure_output_resampler_locked(cand_sr, blocksize)
+                self._hw_samplerate = int(cand_sr)
+                # blocksize=0 lets WASAPI deliver its native period (e.g. 441 @ 44.1kHz, 480 @ 48kHz)
                 stream = sd.RawOutputStream(
                     samplerate=cand_sr,
                     channels=CHANNELS,
                     dtype="int16",
-                    blocksize=blocksize,
+                    blocksize=0,
                     device=cand_dev,
                     latency="low",
                     callback=self._audio_callback,
@@ -341,14 +359,12 @@ class SyncAudioPlayer:
                 self._stream_error = None
                 with _STREAM_LOCK:
                     _ACTIVE_HW_STREAMS += 1
-                if cand_sr != SAMPLE_RATE or cand_dev != dev_id:
-                    logger.info(
-                        "Opened audio output device=%s at %d Hz (blocksize=%d; live 48kHz->%dHz resample active)",
-                        cand_dev,
-                        cand_sr,
-                        blocksize,
-                        cand_sr,
-                    )
+                logger.info(
+                    "Opened audio output device=%s at %d Hz (continuous 48kHz->%dHz PLL resampler active)",
+                    cand_dev,
+                    cand_sr,
+                    cand_sr,
+                )
                 return
             except Exception as exc:
                 last_exc = exc
@@ -405,27 +421,8 @@ class SyncAudioPlayer:
             release_high_res_timer()
 
     def _audio_callback(self, outdata: Any, frames: int, time_info: Any, status: Any) -> None:
-        pcm = self.pull_frame(now_ms_float())
+        pcm = self.render_pcm_i16(frames, self._hw_samplerate, now_ms_float())
         out_len = len(outdata)
-        if self._resample_i0 is not None and self._resample_i1 is not None and self._resample_frac is not None:
-            cur = np.frombuffer(pcm, dtype="<i2").reshape(FRAME_SAMPLES, CHANNELS).astype(np.float32)
-            prev = self._resample_prev if self._resample_prev is not None else np.zeros((1, CHANNELS), dtype=np.float32)
-            padded = np.vstack((prev, cur))
-            self._resample_prev = cur[-1:, :]
-            i0 = self._resample_i0
-            i1 = self._resample_i1
-            frac = self._resample_frac
-            if frames == self._hw_blocksize:
-                interp = padded[i0] * (1.0 - frac) + padded[i1] * frac
-            else:
-                pos = 1.0 + np.arange(frames, dtype=np.float64) * (float(FRAME_SAMPLES) / float(max(1, frames)))
-                pos = np.clip(pos, 0.0, float(FRAME_SAMPLES))
-                fi0 = np.floor(pos).astype(np.int32)
-                fi1 = np.minimum(fi0 + 1, FRAME_SAMPLES)
-                ffrac = (pos - fi0).astype(np.float32)[:, np.newaxis]
-                interp = padded[fi0] * (1.0 - ffrac) + padded[fi1] * ffrac
-            pcm = np.rint(np.clip(interp, -32768.0, 32767.0)).astype("<i2").tobytes()
-
         if len(pcm) == out_len:
             outdata[:] = pcm
         else:
@@ -458,13 +455,51 @@ class SyncAudioPlayer:
             self.dsp.reset_state()
         elif not was_playing:
             # Ensure fresh stream lock-in on resume
-            with self._queue_lock:
-                self._in_stream = False
+            with self._render_lock:
+                self._reset_ring_locked()
+
+    def _reset_ring_locked(self) -> None:
+        self._ring_head = 0
+        self._ring_tail = 0
+        self._ring_head_leader_ms = 0.0
+        self._resample_phase = 0.0
+        self._stream_locked = False
+        self._in_plc = False
+        self._plc_dry_samples = 0
+        self._last_audio_tail.fill(0.0)
+        self._err_ema_ms = 0.0
+        self._pll_rate = 1.0
 
     def flush(self) -> None:
-        with self._queue_lock:
-            self._heap.clear()
-            self._in_stream = False
+        with self._render_lock:
+            self._reset_ring_locked()
+            with self._queue_lock:
+                self._heap.clear()
+                self._queued_samples = 0
+
+    def play_calibration_pcm(self, pcm_f32: np.ndarray) -> None:
+        """Queue 48kHz Float32 calibration audio (chirp/tone), bypassing jitter buffer and EQ."""
+        arr = np.asarray(pcm_f32, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = np.column_stack((arr, arr))
+        elif arr.ndim == 2 and arr.shape[1] == 1:
+            arr = np.repeat(arr, 2, axis=1)
+        elif arr.ndim != 2 or arr.shape[1] < 2:
+            raise ValueError(f"Invalid calibration PCM shape: {arr.shape}")
+        if arr.shape[0] == 0:
+            return
+        buf = np.ascontiguousarray(arr[:, :2], dtype=np.float32)
+        with self._cal_lock:
+            self._cal_buf = buf
+            self._cal_pos = 0
+            self._cal_phase = 0.0
+
+    def clear_calibration(self) -> None:
+        """Stop any active acoustic calibration signal and resume normal stream."""
+        with self._cal_lock:
+            self._cal_buf = None
+            self._cal_pos = 0
+            self._cal_phase = 0.0
 
     def set_device(self, device_id: Optional[int]) -> None:
         with self._stream_op_lock:
@@ -473,12 +508,15 @@ class SyncAudioPlayer:
                 self._open_hw_stream_locked()
 
     def enqueue_frame(self, seq: int, play_at_leader_ms: int, pcm_bytes: bytes) -> None:
-        """Push an incoming timestamped 20ms stereo PCM16 frame into the jitter buffer."""
-        if len(pcm_bytes) != FRAME_BYTES:
-            if len(pcm_bytes) < FRAME_BYTES:
-                pcm_bytes = pcm_bytes + b"\x00" * (FRAME_BYTES - len(pcm_bytes))
-            else:
-                pcm_bytes = pcm_bytes[:FRAME_BYTES]
+        """Push an incoming timestamped stereo PCM16 frame (5ms..20ms) into the jitter buffer."""
+        n_bytes = len(pcm_bytes)
+        if n_bytes < BYTES_PER_STEREO_SAMPLE:
+            return
+        rem = n_bytes % BYTES_PER_STEREO_SAMPLE
+        if rem != 0:
+            pcm_bytes = pcm_bytes[: n_bytes - rem]
+            n_bytes = len(pcm_bytes)
+        n_samples = n_bytes // BYTES_PER_STEREO_SAMPLE
 
         with self._state_lock:
             is_playing = self._playing
@@ -488,55 +526,391 @@ class SyncAudioPlayer:
             if not is_playing:
                 return
             heapq.heappush(self._heap, (int(play_at_leader_ms), int(seq), pcm_bytes))
-            while len(self._heap) > _MAX_QUEUE_FRAMES:
-                heapq.heappop(self._heap)
+            self._queued_samples += n_samples
+            while self._queued_samples > _MAX_QUEUED_SAMPLES and self._heap:
+                _, _, dropped_pcm = heapq.heappop(self._heap)
+                self._queued_samples -= len(dropped_pcm) // BYTES_PER_STEREO_SAMPLE
                 self._dropped_late += 1
 
-    def pull_frame(self, now_local_ms: Optional[float] = None) -> bytes:
-        """Pop the frame due at `now_local_ms`, run DSP, or return 20ms silence."""
+    @staticmethod
+    def _pcm16_to_f32(pcm_bytes: bytes) -> np.ndarray:
+        samples = np.frombuffer(pcm_bytes, dtype="<i2").reshape(-1, CHANNELS)
+        return samples.astype(np.float32) * np.float32(1.0 / 32768.0)
+
+    def _ring_append_locked(self, chunk: np.ndarray) -> None:
+        n = chunk.shape[0]
+        if n <= 0:
+            return
+        if self._ring_tail + n > _RING_CAPACITY:
+            rem = self._ring_tail - self._ring_head
+            if rem > 0:
+                self._ring_buf[:rem] = self._ring_buf[self._ring_head : self._ring_tail]
+            self._ring_head = 0
+            self._ring_tail = rem
+            if self._ring_tail + n > _RING_CAPACITY:
+                overflow = (self._ring_tail + n) - _RING_CAPACITY
+                keep = max(0, self._ring_tail - overflow)
+                if keep > 0:
+                    self._ring_buf[:keep] = self._ring_buf[overflow : self._ring_tail]
+                self._ring_head_leader_ms += overflow * (1000.0 / SAMPLE_RATE)
+                self._ring_tail = keep
+                if n > _RING_CAPACITY:
+                    chunk = chunk[-_RING_CAPACITY:]
+                    n = _RING_CAPACITY
+        self._ring_buf[self._ring_tail : self._ring_tail + n] = chunk
+        self._ring_tail += n
+
+    def _update_last_tail_locked(self, chunk: np.ndarray) -> None:
+        n = chunk.shape[0]
+        if n >= _PLC_SAMPLES:
+            self._last_audio_tail[:] = chunk[-_PLC_SAMPLES:]
+        elif n > 0:
+            keep = _PLC_SAMPLES - n
+            self._last_audio_tail[:keep] = self._last_audio_tail[n:]
+            self._last_audio_tail[keep:] = chunk
+
+    def _make_plc_fadeout_locked(self, n_samples: int) -> np.ndarray:
+        fade_n = min(n_samples, _PLC_SAMPLES)
+        tail_rev = self._last_audio_tail[-fade_n:][::-1]
+        if fade_n == _PLC_SAMPLES:
+            faded = tail_rev * _PLC_FADE_OUT
+        else:
+            curve = (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32))))[:, np.newaxis]
+            faded = tail_rev * curve
+        if n_samples > fade_n:
+            out = np.zeros((n_samples, CHANNELS), dtype=np.float32)
+            out[:fade_n] = faded
+            return out
+        return faded
+
+    @staticmethod
+    def _apply_fade_in(chunk: np.ndarray) -> np.ndarray:
+        n = chunk.shape[0]
+        fade_n = min(n, _PLC_SAMPLES)
+        if fade_n <= 0:
+            return chunk
+        out = chunk.copy()
+        if fade_n == _PLC_SAMPLES:
+            out[:fade_n] *= _PLC_FADE_IN
+        else:
+            curve = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32))))[:, np.newaxis]
+            out[:fade_n] *= curve
+        return out
+
+    def _crossfade_resync_locked(self, expected_leader_ms: float) -> None:
+        """Smoothly crossfade-resync to the packet closest to `expected_leader_ms` when |err| > 150ms."""
+        avail = self._ring_tail - self._ring_head
+        if avail >= _PLC_SAMPLES:
+            old_tail = self._ring_buf[self._ring_head : self._ring_head + _PLC_SAMPLES].copy()
+        elif avail > 0:
+            old_tail = np.zeros((_PLC_SAMPLES, CHANNELS), dtype=np.float32)
+            old_tail[:avail] = self._ring_buf[self._ring_head : self._ring_tail]
+            rem = _PLC_SAMPLES - avail
+            old_tail[avail:] = self._make_plc_fadeout_locked(rem)
+        else:
+            old_tail = self._make_plc_fadeout_locked(_PLC_SAMPLES)
+
+        self._ring_head = 0
+        self._ring_tail = 0
+        self._resample_phase = 0.0
+        self._err_ema_ms = 0.0
+        self._pll_rate = 1.0
+
+        picked: Optional[Tuple[int, bytes]] = None
+        with self._queue_lock:
+            while self._heap and self._heap[0][0] < expected_leader_ms - 10.0:
+                _, _, stale_pcm = heapq.heappop(self._heap)
+                self._queued_samples -= len(stale_pcm) // BYTES_PER_STEREO_SAMPLE
+                self._dropped_late += 1
+            if self._heap and self._heap[0][0] <= expected_leader_ms + 30.0:
+                pkt_ms, _, pcm_bytes = heapq.heappop(self._heap)
+                self._queued_samples -= len(pcm_bytes) // BYTES_PER_STEREO_SAMPLE
+                self._played_frames += 1
+                picked = (pkt_ms, pcm_bytes)
+
+        if picked is not None:
+            pkt_ms, pcm_bytes = picked
+            proc = self.dsp.process_float32(self._pcm16_to_f32(pcm_bytes))
+            k = min(proc.shape[0], _PLC_SAMPLES)
+            if k > 0:
+                proc = proc.copy()
+                if k == _PLC_SAMPLES:
+                    proc[:k] = old_tail[:k] * _PLC_FADE_OUT + proc[:k] * _PLC_FADE_IN
+                else:
+                    fin = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, k, dtype=np.float32))))[:, np.newaxis]
+                    proc[:k] = old_tail[:k] * (1.0 - fin) + proc[:k] * fin
+            self._ring_head_leader_ms = float(pkt_ms)
+            self._stream_locked = True
+            self._in_plc = False
+            self._plc_dry_samples = 0
+            self._ring_append_locked(proc)
+            self._update_last_tail_locked(proc)
+        else:
+            # Fade out gracefully and unlock to wait cleanly for future scheduled packets
+            faded = old_tail * _PLC_FADE_OUT
+            self._ring_head_leader_ms = expected_leader_ms
+            self._ring_append_locked(faded)
+            self._in_plc = True
+            self._plc_dry_samples = _DRY_UNLOCK_SAMPLES
+            self._stream_locked = False
+
+    def _fill_ring_to_locked(self, need_samples: int, expected_leader_ms: float) -> bool:
+        """Ensure `_ring_buf` has at least `need_samples` 48 kHz frames. Returns False if still silent."""
+        if not self._stream_locked:
+            picked: Optional[Tuple[int, bytes]] = None
+            with self._queue_lock:
+                while self._heap and self._heap[0][0] < expected_leader_ms - 45.0:
+                    _, _, stale_pcm = heapq.heappop(self._heap)
+                    self._queued_samples -= len(stale_pcm) // BYTES_PER_STEREO_SAMPLE
+                    self._dropped_late += 1
+                if not self._heap:
+                    self._silence_frames += 1
+                    return False
+                if self._heap[0][0] > expected_leader_ms + 8.0:
+                    self._silence_frames += 1
+                    return False
+                pkt_ms, _, pcm_bytes = heapq.heappop(self._heap)
+                self._queued_samples -= len(pcm_bytes) // BYTES_PER_STEREO_SAMPLE
+                self._played_frames += 1
+                picked = (pkt_ms, pcm_bytes)
+
+            pkt_ms, pcm_bytes = picked
+            proc = self.dsp.process_float32(self._pcm16_to_f32(pcm_bytes))
+            proc = self._apply_fade_in(proc)
+            self._ring_head = 0
+            self._ring_tail = 0
+            self._resample_phase = 0.0
+            self._ring_head_leader_ms = float(pkt_ms)
+            self._stream_locked = True
+            self._in_plc = False
+            self._plc_dry_samples = 0
+            self._err_ema_ms = float(pkt_ms) - expected_leader_ms
+            self._pll_rate = 1.0
+            self._ring_append_locked(proc)
+            self._update_last_tail_locked(proc)
+
+        while (self._ring_tail - self._ring_head) < need_samples:
+            avail = self._ring_tail - self._ring_head
+            tail_leader_ms = self._ring_head_leader_ms + avail * (1000.0 / SAMPLE_RATE)
+
+            action = "dry"
+            picked_pcm: Optional[bytes] = None
+            gap_ms = 0.0
+            with self._queue_lock:
+                while self._heap and self._heap[0][0] < tail_leader_ms - 15.0:
+                    _, _, stale_pcm = heapq.heappop(self._heap)
+                    self._queued_samples -= len(stale_pcm) // BYTES_PER_STEREO_SAMPLE
+                    self._dropped_late += 1
+                if self._heap:
+                    pkt_ms = self._heap[0][0]
+                    gap_ms = float(pkt_ms) - tail_leader_ms
+                    if gap_ms <= 2.5:
+                        _, _, picked_pcm = heapq.heappop(self._heap)
+                        self._queued_samples -= len(picked_pcm) // BYTES_PER_STEREO_SAMPLE
+                        self._played_frames += 1
+                        action = "pop"
+                    elif gap_ms <= 120.0:
+                        action = "gap"
+                    else:
+                        action = "big_gap"
+
+            if action == "pop" and picked_pcm is not None:
+                proc = self.dsp.process_float32(self._pcm16_to_f32(picked_pcm))
+                if self._in_plc:
+                    proc = self._apply_fade_in(proc)
+                    self._in_plc = False
+                    self._plc_dry_samples = 0
+                self._ring_append_locked(proc)
+                self._update_last_tail_locked(proc)
+            elif action == "gap":
+                gap_samples = max(1, int(round(gap_ms * SAMPLE_RATE / 1000.0)))
+                fill_n = min(gap_samples, max(_PLC_SAMPLES, need_samples - avail))
+                if not self._in_plc:
+                    plc_chunk = self._make_plc_fadeout_locked(fill_n)
+                    self._in_plc = True
+                    self._plc_dry_samples = fill_n
+                else:
+                    plc_chunk = np.zeros((fill_n, CHANNELS), dtype=np.float32)
+                    self._plc_dry_samples += fill_n
+                with self._queue_lock:
+                    self._plc_frames += 1
+                self._ring_append_locked(plc_chunk)
+            elif action == "big_gap":
+                rem_need = max(1, need_samples - avail)
+                if not self._in_plc:
+                    fade_n = max(rem_need, _PLC_SAMPLES)
+                    self._ring_append_locked(self._make_plc_fadeout_locked(fade_n))
+                    self._in_plc = True
+                    with self._queue_lock:
+                        self._plc_frames += 1
+                else:
+                    self._ring_append_locked(np.zeros((rem_need, CHANNELS), dtype=np.float32))
+                    with self._queue_lock:
+                        self._silence_frames += 1
+                self._stream_locked = False
+                break
+            else:
+                # Queue genuinely dry
+                rem_need = max(1, need_samples - avail)
+                if not self._in_plc:
+                    fade_n = max(rem_need, _PLC_SAMPLES)
+                    self._ring_append_locked(self._make_plc_fadeout_locked(fade_n))
+                    self._in_plc = True
+                    self._plc_dry_samples = fade_n
+                    with self._queue_lock:
+                        self._plc_frames += 1
+                else:
+                    self._ring_append_locked(np.zeros((rem_need, CHANNELS), dtype=np.float32))
+                    self._plc_dry_samples += rem_need
+                    with self._queue_lock:
+                        self._silence_frames += 1
+                if self._plc_dry_samples >= _DRY_UNLOCK_SAMPLES:
+                    self._stream_locked = False
+                    break
+
+        return (self._ring_tail - self._ring_head) > 0
+
+    def _render_calibration_if_active(self, frames: int, hw_sr: int) -> Optional[np.ndarray]:
+        """Pull & resample calibration audio if queued (bypasses jitter buffer & EQ, keeps volume)."""
+        with self._cal_lock:
+            buf = self._cal_buf
+            if buf is None:
+                return None
+            total = buf.shape[0]
+            rem = total - self._cal_pos
+            if rem <= 0:
+                self._cal_buf = None
+                self._cal_pos = 0
+                self._cal_phase = 0.0
+                return None
+
+            step = float(SAMPLE_RATE) / float(hw_sr)
+            exact_copy = abs(step - 1.0) < 1e-9 and self._cal_phase < 1e-9
+            need = frames if exact_copy else (int(math.floor(self._cal_phase + frames * step)) + 2)
+
+            if rem >= need:
+                src = buf[self._cal_pos : self._cal_pos + need]
+            else:
+                src = np.zeros((need, CHANNELS), dtype=np.float32)
+                src[:rem] = buf[self._cal_pos : total]
+
+            if exact_copy:
+                out = src[:frames].copy()
+                int_adv = frames
+                new_phase = 0.0
+            else:
+                pos = self._cal_phase + np.arange(frames, dtype=np.float64) * step
+                i0 = np.floor(pos).astype(np.int32)
+                frac = (pos - i0).astype(np.float32)[:, np.newaxis]
+                out = src[i0] * (1.0 - frac) + src[i0 + 1] * frac
+                next_phase = self._cal_phase + frames * step
+                int_adv = int(math.floor(next_phase))
+                new_phase = next_phase - int_adv
+
+            self._cal_pos += int_adv
+            self._cal_phase = new_phase
+            if self._cal_pos >= total:
+                self._cal_buf = None
+                self._cal_pos = 0
+                self._cal_phase = 0.0
+
+        vol = self.dsp.volume
+        if vol != 1.0:
+            out = out * np.float32(vol)
+        np.clip(out, -1.0, 1.0, out=out)
+
+        # Ensure normal stream re-locks cleanly once calibration finishes
+        with self._render_lock:
+            if self._stream_locked:
+                self._reset_ring_locked()
+        return out
+
+    def render_float32(self, frames: int, hw_sr: int = SAMPLE_RATE, now_local_ms: Optional[float] = None) -> np.ndarray:
+        """Render `frames` stereo float32 samples at `hw_sr` Hz via continuous PLL + fractional resampler."""
+        if frames <= 0:
+            return np.zeros((0, CHANNELS), dtype=np.float32)
+
+        # 1. Calibration signal takes priority (works even when normal playback is paused!)
+        cal_out = self._render_calibration_if_active(frames, hw_sr)
+        if cal_out is not None:
+            return cal_out
+
         now_val = now_ms_float() if now_local_ms is None else float(now_local_ms)
 
         with self._state_lock:
             if not self._playing:
-                return _SILENCE_FRAME
+                return np.zeros((frames, CHANNELS), dtype=np.float32)
             offset_ms = self._clock_offset_ms
             delay_ms = self._delay_ms
 
-        pcm_to_play: Optional[bytes] = None
-        with self._queue_lock:
-            # 1. Drop stale frames (>45ms past their scheduled local playback instant)
-            while self._heap:
-                play_at_leader_ms = self._heap[0][0]
-                target_local_ms = play_at_leader_ms + offset_ms + delay_ms
-                if target_local_ms < now_val - 45.0:
-                    heapq.heappop(self._heap)
-                    self._dropped_late += 1
-                    self._in_stream = False
-                else:
-                    break
+        expected_leader_ms = now_val - offset_ms - delay_ms
 
-            # 2. Check whether next frame is due
-            if not self._heap:
-                self._silence_frames += 1
-                self._in_stream = False
+        with self._render_lock:
+            if self._stream_locked:
+                playhead_leader_ms = self._ring_head_leader_ms + self._resample_phase * (1000.0 / SAMPLE_RATE)
+                err_ms = playhead_leader_ms - expected_leader_ms
+                if abs(err_ms) > _HARD_RESYNC_ERR_MS:
+                    self._crossfade_resync_locked(expected_leader_ms)
+                else:
+                    self._err_ema_ms = 0.85 * self._err_ema_ms + 0.15 * err_ms
+                    if abs(self._err_ema_ms) <= _PLL_DEADBAND_MS:
+                        self._pll_rate = 1.0
+                    else:
+                        mag = min(
+                            1.0,
+                            (abs(self._err_ema_ms) - _PLL_DEADBAND_MS) / (_PLL_MAX_ERR_MS - _PLL_DEADBAND_MS),
+                        )
+                        corr = _PLL_MAX_RATE_DELTA * mag
+                        # err > 0 (ahead) -> slow down (<1.0); err < 0 (behind) -> speed up (>1.0)
+                        self._pll_rate = 1.0 - math.copysign(corr, self._err_ema_ms)
+
+            step = (float(SAMPLE_RATE) / float(hw_sr)) * self._pll_rate
+            exact_copy = abs(step - 1.0) < 1e-9 and self._resample_phase < 1e-9
+            need = frames if exact_copy else (int(math.floor(self._resample_phase + frames * step)) + 2)
+
+            if not self._fill_ring_to_locked(need, expected_leader_ms):
+                return np.zeros((frames, CHANNELS), dtype=np.float32)
+
+            avail = self._ring_tail - self._ring_head
+            if avail < need:
+                self._ring_append_locked(np.zeros((need - avail, CHANNELS), dtype=np.float32))
+
+            if exact_copy:
+                out = self._ring_buf[self._ring_head : self._ring_head + frames].copy()
+                self._ring_head += frames
+                self._ring_head_leader_ms += frames * (1000.0 / SAMPLE_RATE)
             else:
-                play_at_leader_ms = self._heap[0][0]
-                target_local_ms = play_at_leader_ms + offset_ms + delay_ms
-                # On cold start (after silence), wait until within +8ms of target so steady-state
-                # playback sits comfortably inside [-25ms, +20ms] without boundary chatter.
-                early_threshold = 20.0 if self._in_stream else 8.0
-                if target_local_ms > now_val + early_threshold:
-                    self._silence_frames += 1
-                    self._in_stream = False
-                else:
-                    _, _, pcm_to_play = heapq.heappop(self._heap)
-                    self._played_frames += 1
-                    self._in_stream = True
+                src = self._ring_buf[self._ring_head : self._ring_head + need]
+                pos = self._resample_phase + np.arange(frames, dtype=np.float64) * step
+                i0 = np.floor(pos).astype(np.int32)
+                frac = (pos - i0).astype(np.float32)[:, np.newaxis]
+                out = src[i0] * (1.0 - frac) + src[i0 + 1] * frac
+                next_phase = self._resample_phase + frames * step
+                int_adv = int(math.floor(next_phase))
+                self._ring_head += int_adv
+                self._ring_head_leader_ms += int_adv * (1000.0 / SAMPLE_RATE)
+                self._resample_phase = next_phase - int_adv
 
-        if pcm_to_play is None:
-            return _SILENCE_FRAME
+            if self._ring_head >= self._ring_tail:
+                self._ring_head = 0
+                self._ring_tail = 0
 
-        return self.dsp.process_pcm16(pcm_to_play)
+            return out
+
+    def render_pcm_i16(self, frames: int, hw_sr: int = SAMPLE_RATE, now_local_ms: Optional[float] = None) -> bytes:
+        """Render `frames` stereo PCM16 LE samples at `hw_sr` Hz."""
+        if frames <= 0:
+            return b""
+        out_f32 = self.render_float32(frames, hw_sr, now_local_ms)
+        if not np.any(out_f32):
+            return b"\x00" * (frames * BYTES_PER_STEREO_SAMPLE)
+        out_i16 = np.rint(np.clip(out_f32, -1.0, 1.0) * np.float32(32767.0)).astype("<i2")
+        return out_i16.tobytes()
+
+    def pull_frame(self, now_local_ms: Optional[float] = None) -> bytes:
+        """Render the next 20ms (960 stereo frames @ 48kHz) PCM16 frame."""
+        now_val = now_ms_float() if now_local_ms is None else float(now_local_ms)
+        return self.render_pcm_i16(FRAME_SAMPLES, SAMPLE_RATE, now_val)
 
     def get_stats(self) -> Dict[str, Any]:
         with self._queue_lock:
@@ -544,6 +918,7 @@ class SyncAudioPlayer:
             played = self._played_frames
             dropped = self._dropped_late
             silence = self._silence_frames
+            plc = self._plc_frames
             qdepth = len(self._heap)
         rms_l, rms_r = self.dsp.last_rms
         with self._state_lock:
@@ -555,7 +930,11 @@ class SyncAudioPlayer:
             "played_frames": played,
             "dropped_late": dropped,
             "silence_frames": silence,
+            "plc_frames": plc,
             "queue_depth": qdepth,
+            "pll_rate": round(float(self._pll_rate), 6),
+            "sync_error_ms": round(float(self._err_ema_ms), 2),
+            "hw_samplerate": int(self._hw_samplerate),
             "rms_l": round(float(rms_l), 4),
             "rms_r": round(float(rms_r), 4),
             "stream_active": bool(self._running and (self._virtual_sink is not None or self._stream is not None)),
@@ -599,15 +978,17 @@ class AudioSourceReader:
             self._close_file_locked()
             self._mode = "test_tone"
             self._custom_generator = None
+            self._pcm_buf.clear()
 
     def set_custom_generator(self, fn: Callable[[int], bytes], label: str = "custom") -> None:
-        """Install a custom generator `fn(sample_index) -> 3840 bytes PCM16` (useful for tests)."""
+        """Install a custom generator `fn(sample_index) -> PCM16 bytes` (useful for tests)."""
         with self._lock:
             self._close_file_locked()
             self._mode = "custom"
             self._custom_generator = fn
             self._file_name = label
             self._sample_index = 0
+            self._pcm_buf.clear()
 
     def set_file(self, path: str) -> Dict[str, Any]:
         """Open a local WAV/MP3/FLAC/OGG file for seamless 48kHz stereo looped playback."""
@@ -718,27 +1099,36 @@ class AudioSourceReader:
                 "position_sec": round(position, 2),
             }
 
-    def read_frame(self) -> bytes:
-        """Return the next 3840 bytes (960 stereo frames @ 48kHz PCM16)."""
+    def read_frame(self, samples: int = FRAME_SAMPLES) -> bytes:
+        """Return the next `samples` stereo frames @ 48kHz PCM16 (`samples * 4` bytes)."""
+        n_samples = max(1, int(samples))
+        need_bytes = n_samples * BYTES_PER_STEREO_SAMPLE
         with self._lock:
             if self._mode == "custom" and self._custom_generator is not None:
-                data = self._custom_generator(self._sample_index)
-                self._sample_index += FRAME_SAMPLES
+                while len(self._pcm_buf) < need_bytes:
+                    chunk = self._custom_generator(self._sample_index)
+                    if not chunk:
+                        self._pcm_buf.extend(b"\x00" * need_bytes)
+                        break
+                    self._sample_index += len(chunk) // BYTES_PER_STEREO_SAMPLE
+                    self._pcm_buf.extend(chunk)
+                data = bytes(self._pcm_buf[:need_bytes])
+                del self._pcm_buf[:need_bytes]
                 return data
             if self._mode == "file" and (self._wave_handle is not None or self._sf_handle is not None):
                 try:
-                    return self._read_file_frame_locked()
+                    return self._read_file_frame_locked(n_samples)
                 except Exception as exc:
                     logger.warning("File read failed, falling back to test tone: %s", exc)
                     self._close_file_locked()
                     self._mode = "test_tone"
-            return self._generate_test_tone_locked()
+            return self._generate_test_tone_locked(n_samples)
 
-    def _generate_test_tone_locked(self) -> bytes:
+    def _generate_test_tone_locked(self, n_samples: int = FRAME_SAMPLES) -> bytes:
         """Warm 62/125Hz sub-bass pulse + 440/880Hz stereo mids + 4kHz L/R panning shimmer."""
         idx = self._sample_index
-        self._sample_index += FRAME_SAMPLES
-        t = (idx + np.arange(FRAME_SAMPLES, dtype=np.float64)) / float(SAMPLE_RATE)
+        self._sample_index += n_samples
+        t = (idx + np.arange(n_samples, dtype=np.float64)) / float(SAMPLE_RATE)
         two_pi = 2.0 * math.pi
 
         # 120 BPM warm bass pulse envelope (2 Hz)
@@ -759,7 +1149,7 @@ class AudioSourceReader:
         left = sub_bass + mid_l + shim_l
         right = sub_bass + mid_r + shim_r
 
-        stereo = np.empty((FRAME_SAMPLES, 2), dtype=np.float64)
+        stereo = np.empty((n_samples, 2), dtype=np.float64)
         stereo[:, 0] = left
         stereo[:, 1] = right
         pcm = np.rint(np.clip(stereo, -1.0, 1.0) * 32767.0).astype("<i2")
@@ -825,8 +1215,9 @@ class AudioSourceReader:
             out = np.vstack((out, pad))
         return out
 
-    def _read_file_frame_locked(self) -> bytes:
-        while len(self._pcm_buf) < FRAME_BYTES:
+    def _read_file_frame_locked(self, n_samples: int = FRAME_SAMPLES) -> bytes:
+        need_bytes = n_samples * BYTES_PER_STEREO_SAMPLE
+        while len(self._pcm_buf) < need_bytes:
             if self._src_rate == SAMPLE_RATE:
                 # Direct 48kHz read in 100ms chunks (4800 frames) for efficiency
                 block = self._read_raw_stereo_float_locked(FRAME_SAMPLES * 5)
@@ -856,6 +1247,6 @@ class AudioSourceReader:
                 pcm = np.rint(np.clip(resampled, -1.0, 1.0) * 32767.0).astype("<i2")
                 self._pcm_buf.extend(pcm.tobytes())
 
-        frame = bytes(self._pcm_buf[:FRAME_BYTES])
-        del self._pcm_buf[:FRAME_BYTES]
+        frame = bytes(self._pcm_buf[:need_bytes])
+        del self._pcm_buf[:need_bytes]
         return frame

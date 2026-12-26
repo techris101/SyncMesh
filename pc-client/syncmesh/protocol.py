@@ -15,16 +15,27 @@ AUDIO_PORT = 47472
 # Audio Stream Constants
 SAMPLE_RATE = 48000
 CHANNELS = 2
+BYTES_PER_STEREO_SAMPLE = CHANNELS * 2  # 4 bytes per stereo PCM16 sample
 FRAME_MS = 20
-FRAME_SAMPLES = 960  # 20ms @ 48kHz
-FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2  # 3840 bytes PCM16 stereo
+FRAME_SAMPLES = 960  # Legacy 20ms @ 48kHz
+FRAME_BYTES = FRAME_SAMPLES * BYTES_PER_STEREO_SAMPLE  # 3840 bytes PCM16 stereo
+TX_FRAME_MS = 5
+TX_FRAME_SAMPLES = 240  # Sub-MTU 5ms @ 48kHz
+TX_FRAME_BYTES = TX_FRAME_SAMPLES * BYTES_PER_STEREO_SAMPLE  # 960 bytes PCM16 stereo
+MIN_FRAME_SAMPLES = 60
+MAX_FRAME_SAMPLES = 960
+MIN_FRAME_BYTES = MIN_FRAME_SAMPLES * BYTES_PER_STEREO_SAMPLE  # 240 bytes
+MAX_FRAME_BYTES = MAX_FRAME_SAMPLES * BYTES_PER_STEREO_SAMPLE  # 3840 bytes
 LEAD_BUFFER_MS = 250
 
-# Binary Packet Format: [4B magic "SM01"][4B seq uint32 BE][8B play_at_leader_ms int64 BE][3840B PCM16 LE]
+# Binary Packet Format: [4B magic "SM01"][4B seq uint32 BE][8B play_at_leader_ms int64 BE][N*4B PCM16 LE]
+# Default TX is 5ms (240 samples = 960B payload -> 976B total < 1472B Wi-Fi MTU, zero IP fragmentation).
+# Accepts any N in [60..960] samples (including legacy 20ms = 3856B packets).
 PACKET_MAGIC = b"SM01"
 HEADER_STRUCT = struct.Struct("!4sIq")
 HEADER_SIZE = HEADER_STRUCT.size  # 16 bytes
-PACKET_SIZE = HEADER_SIZE + FRAME_BYTES  # 3856 bytes
+PACKET_SIZE = HEADER_SIZE + FRAME_BYTES  # 3856 bytes (legacy 20ms)
+TX_PACKET_SIZE = HEADER_SIZE + TX_FRAME_BYTES  # 976 bytes (sub-MTU 5ms)
 
 # EQ Center Frequencies (Hz) and Q
 EQ_BANDS_HZ: Tuple[int, ...] = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
@@ -120,18 +131,25 @@ class DspConfig:
 
 
 def pack_audio_packet(seq: int, play_at_leader_ms: int, pcm_bytes: bytes) -> bytes:
-    """Pack a 16-byte SM01 header + 3840-byte PCM16 stereo payload."""
-    if len(pcm_bytes) != FRAME_BYTES:
-        if len(pcm_bytes) < FRAME_BYTES:
-            pcm_bytes = pcm_bytes + b"\x00" * (FRAME_BYTES - len(pcm_bytes))
-        else:
-            pcm_bytes = pcm_bytes[:FRAME_BYTES]
+    """Pack a 16-byte SM01 header + variable PCM16 stereo payload (N*4 bytes, N in [60..960])."""
+    n_bytes = len(pcm_bytes)
+    rem = n_bytes % BYTES_PER_STEREO_SAMPLE
+    if rem != 0:
+        pcm_bytes = pcm_bytes + b"\x00" * (BYTES_PER_STEREO_SAMPLE - rem)
+        n_bytes = len(pcm_bytes)
+    if n_bytes < MIN_FRAME_BYTES:
+        pcm_bytes = pcm_bytes + b"\x00" * (MIN_FRAME_BYTES - n_bytes)
+    elif n_bytes > MAX_FRAME_BYTES:
+        pcm_bytes = pcm_bytes[:MAX_FRAME_BYTES]
     return HEADER_STRUCT.pack(PACKET_MAGIC, seq & 0xFFFFFFFF, int(play_at_leader_ms)) + pcm_bytes
 
 
 def unpack_audio_packet(packet: bytes) -> Optional[Tuple[int, int, bytes]]:
     """Unpack an SM01 UDP packet into (seq, play_at_leader_ms, pcm_bytes) or None if invalid."""
-    if len(packet) != PACKET_SIZE:
+    payload_len = len(packet) - HEADER_SIZE
+    if payload_len < MIN_FRAME_BYTES or payload_len > MAX_FRAME_BYTES:
+        return None
+    if (payload_len % BYTES_PER_STEREO_SAMPLE) != 0:
         return None
     magic, seq, play_at_leader_ms = HEADER_STRUCT.unpack_from(packet, 0)
     if magic != PACKET_MAGIC:

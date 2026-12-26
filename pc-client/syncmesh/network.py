@@ -4,6 +4,7 @@ from __future__ import annotations
 import collections
 import json
 import logging
+import math
 import os
 import socket
 import statistics
@@ -11,6 +12,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
+
+import numpy as np
 
 from .audio_io import (
     AudioSourceReader,
@@ -26,6 +29,8 @@ from .protocol import (
     FRAME_MS,
     LEAD_BUFFER_MS,
     SAMPLE_RATE,
+    TX_FRAME_MS,
+    TX_FRAME_SAMPLES,
     DspConfig,
     clamp,
     decode_json_line,
@@ -45,6 +50,11 @@ logger = logging.getLogger("syncmesh.network")
 _UDP_SOCK_BUF_BYTES = 262144  # 256 KB OS socket buffers for jitter-free UDP bursts
 _DISCOVERY_TTL_SEC = 5.0
 _CLOCK_WINDOW_SIZE = 10
+_CLOCK_STARTUP_BURST = 5
+_CLOCK_OUTLIER_THRESHOLD_MS = 25.0
+_CLOCK_SLEW_ALPHA = 0.10
+_CLOCK_MAX_STEP_MS = 1.5
+_CLOCK_REANCHOR_DRIFT_MS = 200.0
 _PING_BURST_COUNT = 5
 _PING_BURST_INTERVAL_SEC = 0.06
 _PING_STEADY_INTERVAL_SEC = 1.5
@@ -102,7 +112,7 @@ def get_broadcast_targets() -> List[str]:
 
 
 class ClockSync:
-    """NTP-style 4-timestamp monotonic clock synchronizer with minimum-RTT spike rejection."""
+    """NTP-style 4-timestamp monotonic clock synchronizer with startup lock & smooth slewing."""
 
     def __init__(self, window_size: int = _CLOCK_WINDOW_SIZE) -> None:
         self._lock = threading.Lock()
@@ -111,6 +121,7 @@ class ClockSync:
         self._rtt_ms: float = 0.0
         self._last_rtt_ms: float = 0.0
         self._total_samples: int = 0
+        self._consecutive_outliers: int = 0
 
     def reset(self) -> None:
         with self._lock:
@@ -119,6 +130,7 @@ class ClockSync:
             self._rtt_ms = 0.0
             self._last_rtt_ms = 0.0
             self._total_samples = 0
+            self._consecutive_outliers = 0
 
     def add_sample(self, t1: float, t2: float, t3: float, t4: float) -> Tuple[float, float]:
         """Record a PING/PONG exchange and return (estimated_offset_ms, min_rtt_ms)."""
@@ -126,13 +138,46 @@ class ClockSync:
         offset = ((float(t1) - float(t2)) + (float(t4) - float(t3))) / 2.0
 
         with self._lock:
-            self._samples.append((rtt, offset))
             self._total_samples += 1
             self._last_rtt_ms = rtt
 
+            if self._total_samples <= _CLOCK_STARTUP_BURST:
+                # Lock immediately during initial 5-ping startup burst (take minimum-RTT sample)
+                self._samples.append((rtt, offset))
+                self._consecutive_outliers = 0
+                best_rtt, best_off = min(self._samples, key=lambda s: s[0])
+                self._offset_ms = float(best_off)
+                self._rtt_ms = float(best_rtt)
+                return self._offset_ms, self._rtt_ms
+
+            cur_min_rtt = min(s[0] for s in self._samples) if self._samples else self._rtt_ms
+            if rtt > cur_min_rtt + _CLOCK_OUTLIER_THRESHOLD_MS and self._consecutive_outliers < 5:
+                self._consecutive_outliers += 1
+                return self._offset_ms, self._rtt_ms
+
+            if self._consecutive_outliers >= 5 and rtt > cur_min_rtt + _CLOCK_OUTLIER_THRESHOLD_MS:
+                # Network baseline RTT shifted permanently; reset window cleanly
+                self._samples.clear()
+            self._consecutive_outliers = 0
+
+            if abs(offset - self._offset_ms) > _CLOCK_REANCHOR_DRIFT_MS:
+                # Reconnect / re-anchor jump (>200 ms)
+                self._samples.clear()
+                self._samples.append((rtt, offset))
+                self._offset_ms = float(offset)
+                self._rtt_ms = float(rtt)
+                return self._offset_ms, self._rtt_ms
+
+            self._samples.append((rtt, offset))
             min_rtt = min(s[0] for s in self._samples)
-            cluster = [off for r, off in self._samples if r <= min_rtt + 3.0]
-            self._offset_ms = float(statistics.median(cluster))
+            cluster = [off for r, off in self._samples if r <= min_rtt + 5.0]
+            target = float(statistics.median(cluster)) if cluster else float(offset)
+            delta = target - self._offset_ms
+            if abs(delta) > _CLOCK_REANCHOR_DRIFT_MS:
+                self._offset_ms = target
+            else:
+                step = clamp(delta * _CLOCK_SLEW_ALPHA, -_CLOCK_MAX_STEP_MS, _CLOCK_MAX_STEP_MS)
+                self._offset_ms += step
             self._rtt_ms = float(min_rtt)
             return self._offset_ms, self._rtt_ms
 
@@ -610,7 +655,114 @@ class FollowerNode:
                 self.player.set_dsp(cfg)
             except Exception as exc:
                 logger.warning("Invalid SET_DSP message ignored: %s", exc)
+        elif mtype == "CALIBRATE":
+            self._handle_calibrate(msg)
         # Unknown message types ignored for forward compatibility
+
+    @staticmethod
+    def _generate_calibration_chirp(
+        duration_ms: float = 250.0,
+        freq_start: float = 300.0,
+        freq_end: float = 3500.0,
+        gain: float = 0.7,
+    ) -> np.ndarray:
+        """Generate a smooth cosine-tapered stereo linear chirp at 48 kHz."""
+        dur_ms = clamp(float(duration_ms), 20.0, 5000.0)
+        f0 = clamp(float(freq_start), 20.0, 20000.0)
+        f1 = clamp(float(freq_end), 20.0, 20000.0)
+        g = clamp(float(gain), 0.0, 1.0)
+        n = max(1, int(round(dur_ms * SAMPLE_RATE / 1000.0)))
+        dur_s = n / float(SAMPLE_RATE)
+        t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+        phase = 2.0 * math.pi * (f0 * t + 0.5 * ((f1 - f0) / dur_s) * t * t)
+        sig = np.sin(phase)
+        taper = min(int(round(0.010 * SAMPLE_RATE)), n // 4)
+        if taper > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, taper, dtype=np.float64)))
+            sig[:taper] *= ramp
+            sig[-taper:] *= ramp[::-1]
+        mono = (sig * g).astype(np.float32)
+        return np.column_stack((mono, mono))
+
+    @staticmethod
+    def _generate_calibration_tone(
+        freq_hz: float = 1000.0,
+        duration_ms: float = 300.0,
+        gain: float = 0.5,
+    ) -> np.ndarray:
+        """Generate a smooth Hann-tapered stereo pure sine tone at 48 kHz."""
+        freq = clamp(float(freq_hz), 20.0, 20000.0)
+        dur_ms = clamp(float(duration_ms), 20.0, 5000.0)
+        g = clamp(float(gain), 0.0, 1.0)
+        n = max(1, int(round(dur_ms * SAMPLE_RATE / 1000.0)))
+        t = np.arange(n, dtype=np.float64) / float(SAMPLE_RATE)
+        sig = np.sin(2.0 * math.pi * freq * t)
+        taper = min(int(round(0.020 * SAMPLE_RATE)), n // 4)
+        if taper > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, taper, dtype=np.float64)))
+            sig[:taper] *= ramp
+            sig[-taper:] *= ramp[::-1]
+        mono = (sig * g).astype(np.float32)
+        return np.column_stack((mono, mono))
+
+    def _handle_calibrate(self, msg: Dict[str, Any]) -> None:
+        action = str(msg.get("action", "")).strip().lower()
+        if action == "stop":
+            self.player.clear_calibration()
+            return
+
+        with self._lock:
+            sock = self._tcp_sock
+
+        if action == "chirp":
+            try:
+                pcm_f32 = self._generate_calibration_chirp(
+                    duration_ms=float(msg.get("duration_ms", 250.0)),
+                    freq_start=float(msg.get("freq_start", 300.0)),
+                    freq_end=float(msg.get("freq_end", 3500.0)),
+                    gain=float(msg.get("gain", 0.7)),
+                )
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid CALIBRATE chirp parameters: %s", exc)
+                return
+            self.player.play_calibration_pcm(pcm_f32)
+            local_ts = now_ms()
+            leader_est = int(round(local_ts - self.clock_sync.offset_ms))
+            if sock is not None:
+                self._send_json(
+                    sock,
+                    {
+                        "type": "CALIBRATE_ACK",
+                        "action": "chirp",
+                        "play_at_local_ms": int(local_ts),
+                        "leader_est_ms": leader_est,
+                    },
+                )
+        elif action == "tone":
+            try:
+                freq_hz = float(msg.get("freq_hz", 1000.0))
+                pcm_f32 = self._generate_calibration_tone(
+                    freq_hz=freq_hz,
+                    duration_ms=float(msg.get("duration_ms", 300.0)),
+                    gain=float(msg.get("gain", 0.5)),
+                )
+            except (TypeError, ValueError) as exc:
+                logger.warning("Invalid CALIBRATE tone parameters: %s", exc)
+                return
+            self.player.play_calibration_pcm(pcm_f32)
+            local_ts = now_ms()
+            leader_est = int(round(local_ts - self.clock_sync.offset_ms))
+            if sock is not None:
+                self._send_json(
+                    sock,
+                    {
+                        "type": "CALIBRATE_ACK",
+                        "action": "tone",
+                        "freq_hz": freq_hz,
+                        "play_at_local_ms": int(local_ts),
+                        "leader_est_ms": leader_est,
+                    },
+                )
 
 
 @dataclass
@@ -1233,7 +1385,7 @@ class LeaderNode:
 
     def _audio_stream_loop(self) -> None:
         acquire_high_res_timer()
-        period_s = FRAME_MS / 1000.0
+        period_s = TX_FRAME_MS / 1000.0
         try:
             while not self._stop_event.is_set():
                 if not self._playing:
@@ -1245,8 +1397,8 @@ class LeaderNode:
                 frame_idx = 0
 
                 while self._playing and not self._stop_event.is_set():
-                    pcm_bytes = self.source.read_frame()
-                    play_at_leader_ms = base_play_ms + frame_idx * FRAME_MS
+                    pcm_bytes = self.source.read_frame(TX_FRAME_SAMPLES)
+                    play_at_leader_ms = base_play_ms + frame_idx * TX_FRAME_MS
 
                     # Re-anchor if the OS suspended the process so we never stream stale timestamps
                     cur_ms = now_ms()
@@ -1262,7 +1414,7 @@ class LeaderNode:
                     # 1. Deliver to Leader's own local speaker player
                     self.player.enqueue_frame(seq, play_at_leader_ms, pcm_bytes)
 
-                    # 2. Fan out UDP SM01 packet to all connected Followers
+                    # 2. Fan out sub-MTU 5ms (976 B) UDP SM01 packet to all connected Followers
                     with self._lock:
                         targets = [(f.ip, f.udp_port) for f in self._followers.values()]
                         self._tx_packets += 1

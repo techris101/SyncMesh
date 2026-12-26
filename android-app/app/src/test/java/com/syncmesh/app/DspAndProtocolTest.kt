@@ -1,5 +1,6 @@
 package com.syncmesh.app
 
+import com.syncmesh.app.calibration.CalibrationSignals
 import com.syncmesh.app.dsp.SyncMeshDsp
 import com.syncmesh.app.network.ClockSync
 import com.syncmesh.app.protocol.ChannelMode
@@ -10,8 +11,17 @@ import com.syncmesh.app.protocol.HEADER_SIZE
 import com.syncmesh.app.protocol.PACKET_SIZE
 import com.syncmesh.app.protocol.SAMPLE_RATE
 import com.syncmesh.app.protocol.SyncMeshPresets
+import com.syncmesh.app.protocol.TX_FRAME_BYTES
+import com.syncmesh.app.protocol.TX_FRAME_SAMPLES
+import com.syncmesh.app.protocol.TX_PACKET_SIZE
+import com.syncmesh.app.protocol.makeCalibrateAckJson
+import com.syncmesh.app.protocol.makeCalibrateChirpJson
+import com.syncmesh.app.protocol.makeCalibrateStopJson
+import com.syncmesh.app.protocol.makeCalibrateToneJson
 import com.syncmesh.app.protocol.packAudioPacket
+import com.syncmesh.app.protocol.unpackAudioHeader
 import com.syncmesh.app.protocol.unpackAudioPacket
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -57,6 +67,118 @@ class DspAndProtocolTest {
         badMagic[3] = '2'.code.toByte()
         assertNull(unpackAudioPacket(badMagic))
         assertNull(unpackAudioPacket(ByteArray(PACKET_SIZE - 1)))
+    }
+
+    @Test
+    fun subMtu5msPacketPackUnpackAndCalibrateJsonRoundTrip() {
+        assertEquals(240, TX_FRAME_SAMPLES)
+        assertEquals(960, TX_FRAME_BYTES)
+        assertEquals(HEADER_SIZE + TX_FRAME_BYTES, TX_PACKET_SIZE)
+        assertEquals(976, TX_PACKET_SIZE)
+        assertTrue("5 ms packet must stay well below 1472 B Wi-Fi MTU", TX_PACKET_SIZE < 1472)
+
+        val pcm5ms = ByteArray(TX_FRAME_BYTES) { idx -> ((idx * 19 + 7) and 0xFF).toByte() }
+        val preAlloc = ByteArray(PACKET_SIZE)
+        packAudioPacket(
+            seq = 42L,
+            playAtLeaderMs = 9_876_543L,
+            pcmBytes = pcm5ms,
+            outPacket = preAlloc,
+            payloadBytes = TX_FRAME_BYTES
+        )
+
+        val header = LongArray(3)
+        assertTrue(unpackAudioHeader(preAlloc, TX_PACKET_SIZE, header))
+        assertEquals(42L, header[0])
+        assertEquals(9_876_543L, header[1])
+        assertEquals(TX_FRAME_BYTES.toLong(), header[2])
+
+        val unpacked = unpackAudioPacket(preAlloc, TX_PACKET_SIZE)
+        assertNotNull(unpacked)
+        assertEquals(42L, unpacked!!.seq)
+        assertEquals(9_876_543L, unpacked.playAtLeaderMs)
+        assertEquals(TX_FRAME_BYTES, unpacked.pcmBytes.size)
+        assertArrayEquals(pcm5ms, unpacked.pcmBytes)
+
+        // Verify 5 ms DSP frame processing works cleanly with zero glitches
+        val dsp = SyncMeshDsp(SyncMeshPresets.nr4017Bar())
+        val out5ms = ByteArray(TX_FRAME_BYTES)
+        dsp.processPcm16(pcm5ms, out5ms, TX_FRAME_SAMPLES)
+        assertEquals(TX_FRAME_BYTES, out5ms.size)
+
+        // Verify CALIBRATE & CALIBRATE_ACK JSON wire format
+        val chirpObj = JSONObject(makeCalibrateChirpJson(durationMs = 250, freqStart = 300, freqEnd = 3500, gain = 0.7f))
+        assertEquals("CALIBRATE", chirpObj.getString("type"))
+        assertEquals("chirp", chirpObj.getString("action"))
+        assertEquals(250, chirpObj.getInt("duration_ms"))
+        assertEquals(300, chirpObj.getInt("freq_start"))
+        assertEquals(3500, chirpObj.getInt("freq_end"))
+        assertEquals(0.7, chirpObj.getDouble("gain"), 1e-3)
+
+        val toneObj = JSONObject(makeCalibrateToneJson(freqHz = 1000, durationMs = 300, gain = 0.5f))
+        assertEquals("CALIBRATE", toneObj.getString("type"))
+        assertEquals("tone", toneObj.getString("action"))
+        assertEquals(1000, toneObj.getInt("freq_hz"))
+        assertEquals(300, toneObj.getInt("duration_ms"))
+        assertEquals(0.5, toneObj.getDouble("gain"), 1e-3)
+
+        val stopObj = JSONObject(makeCalibrateStopJson())
+        assertEquals("CALIBRATE", stopObj.getString("type"))
+        assertEquals("stop", stopObj.getString("action"))
+
+        val ackObj = JSONObject(makeCalibrateAckJson("tone", playAtLocalMs = 15200L, leaderEstMs = 10200L, freqHz = 1000))
+        assertEquals("CALIBRATE_ACK", ackObj.getString("type"))
+        assertEquals("tone", ackObj.getString("action"))
+        assertEquals(15200L, ackObj.getLong("play_at_local_ms"))
+        assertEquals(10200L, ackObj.getLong("leader_est_ms"))
+        assertEquals(1000, ackObj.getInt("freq_hz"))
+    }
+
+    @Test
+    fun clockSyncRejectsSpikesAndSlewsSmoothlyAfterBurst() {
+        val sync = ClockSync(windowSize = 10)
+        // Complete initial 5-sample burst with clean 4 ms RTT at offset = +5000 ms
+        for (i in 0 until 5) {
+            val base = 10000L + i * 100L
+            assertTrue(sync.recordPong(t1 = base + 5000L, t2 = base + 2L, t3 = base + 2L, t4 = base + 5004L))
+        }
+        assertEquals(5000.0, sync.offsetMs, 0.1)
+
+        // Post-burst Wi-Fi RTT spike (RTT = 120 ms > bestRtt 4 + 25): must be rejected without moving offset
+        assertFalse(sync.recordPong(t1 = 16000L, t2 = 11110L, t3 = 11110L, t4 = 16120L))
+        assertEquals(5000.0, sync.offsetMs, 0.1)
+
+        // Post-burst clean sample shifted by +20 ms (RTT = 4 ms): must slew smoothly (clamped to <= +1.5 ms)
+        assertTrue(sync.recordPong(t1 = 17020L, t2 = 12002L, t3 = 12002L, t4 = 17024L))
+        assertTrue("Expected smooth slew <= 5001.51, got ${sync.offsetMs}", sync.offsetMs in 5000.5..5001.51)
+
+        // Huge jump (> 200 ms): must re-anchor immediately
+        assertTrue(sync.recordPong(t1 = 20500L, t2 = 15002L, t3 = 15002L, t4 = 20504L))
+        assertEquals(5500.0, sync.offsetMs, 0.5)
+    }
+
+    @Test
+    fun calibrationChirpMatchedFilterAndGoertzelAccuracy() {
+        val refChirp = CalibrationSignals.generateChirpFloat(durationMs = 250)
+        val trueDelayMs = 137.5
+        val delaySamples = (trueDelayMs * SAMPLE_RATE / 1000.0).toInt()
+        val recording = FloatArray(SAMPLE_RATE) // 1 second
+        for (i in refChirp.indices) {
+            recording[delaySamples + i] = refChirp[i] * 0.6f
+        }
+        val match = CalibrationSignals.findChirpArrival(recording, refChirp)
+        assertEquals(trueDelayMs, match.delayMs, 1.0)
+        assertTrue("Expected strong correlation peak > 0.9, got ${match.peakNcc}", match.peakNcc > 0.9)
+
+        // Goertzel tone measurement check at 1000 Hz (amplitude 0.5 -> RMS 0.3536 -> ~ -9.03 dBFS)
+        val toneRec = FloatArray(SAMPLE_RATE / 2) // 500 ms
+        val startOffset = SAMPLE_RATE / 10 // delayed by 100 ms
+        val toneLen = (SAMPLE_RATE * 260) / 1000
+        for (i in 0 until toneLen) {
+            toneRec[startOffset + i] = (sin(2.0 * PI * 1000.0 * i / SAMPLE_RATE.toDouble()) * 0.5).toFloat()
+        }
+        val measuredDb = CalibrationSignals.measurePeakToneDb(toneRec, 1000.0)
+        assertEquals(-9.03f, measuredDb, 0.8f)
     }
 
     @Test

@@ -64,7 +64,7 @@ All timestamps are **monotonic milliseconds** (`int64`, e.g., `time.perf_counter
    - Round-trip time: $\text{rtt} = (t_4 - t_1) - (t_3 - t_2)$
    - Clock offset (Follower minus Leader):
      $$\text{clock\_offset} = \frac{(t_1 - t_2) + (t_4 - t_3)}{2}$$
-4. Follower maintains a sliding window of the last 10 samples and selects the minimum-RTT estimate (rejecting Wi-Fi queuing spikes) to hold sub-5 ms synchronization accuracy.
+4. Follower locks immediately during the initial 5-ping startup burst (selecting the minimum-RTT estimate). After lock, RTT outliers (`rtt > min_rtt + 25 ms`) are rejected and `clock_offset` is smoothly slewed toward the minimum-RTT cluster (`alpha = 0.10`, clamped to `±1.5 ms` per update unless drift exceeds `200 ms`) to eliminate Wi-Fi queuing step-jumps.
 
 ### 3.3 `SET_DELAY` (Leader -> Follower)
 ```json
@@ -105,23 +105,48 @@ All timestamps are **monotonic milliseconds** (`int64`, e.g., `time.perf_counter
 - `lp_hz`: 2nd-order Butterworth Low-Pass cutoff in Hz (`0` = bypassed)
 - `limiter`: enables smooth `tanh` soft-clip limiter
 
+### 3.7 `CALIBRATE` / `CALIBRATE_ACK` (Acoustic Latency & Loudness Calibration)
+Leader can trigger calibrated test signals on a Follower (bypassing the jitter buffer and EQ/crossover DSP, while applying the hardware resampler and current speaker volume):
+
+- **Chirp** (Leader -> Follower):
+  ```json
+  {"type": "CALIBRATE", "action": "chirp", "duration_ms": 250, "freq_start": 300, "freq_end": 3500, "gain": 0.7}
+  ```
+  Follower plays a cosine-tapered linear chirp at 48 kHz and immediately replies:
+  ```json
+  {"type": "CALIBRATE_ACK", "action": "chirp", "play_at_local_ms": 18422500, "leader_est_ms": 910930}
+  ```
+- **Tone** (Leader -> Follower):
+  ```json
+  {"type": "CALIBRATE", "action": "tone", "freq_hz": 1000.0, "duration_ms": 300, "gain": 0.5}
+  ```
+  Follower plays a Hann-tapered sine tone and immediately replies:
+  ```json
+  {"type": "CALIBRATE_ACK", "action": "tone", "freq_hz": 1000.0, "play_at_local_ms": 18422900, "leader_est_ms": 911330}
+  ```
+- **Stop** (Leader -> Follower):
+  ```json
+  {"type": "CALIBRATE", "action": "stop"}
+  ```
+  Follower clears any queued calibration signal and resumes normal stream playback.
+
 ---
 
 ## 4. Audio Stream Binary Packet Format (UDP Port 47472)
 
-Each UDP packet is exactly **3856 bytes** (16-byte header + 3840-byte payload):
+Each UDP packet consists of a 16-byte `SM01` header followed by `N * 4` bytes of interleaved stereo PCM16 audio (`N` in `[60..960]` stereo frames at 48,000 Hz). Leaders transmit **5 ms sub-MTU packets** by default (**976 bytes total** = 16 B header + 960 B payload, strictly under the 1472 B Wi-Fi UDP MTU for **zero IP fragmentation**); receivers also accept legacy 20 ms packets (**3856 bytes** = 960 frames).
 
-| Offset | Size   | Type              | Description                                                      |
-|--------|--------|-------------------|------------------------------------------------------------------|
-| `0`    | 4 B    | ASCII bytes       | Magic `"SM01"` (`0x53 0x4D 0x30 0x31`)                           |
-| `4`    | 4 B    | `uint32` (BE)     | Monotonically increasing frame sequence number                   |
-| `8`    | 8 B    | `int64` (BE)      | `play_at_leader_ms` — target Leader monotonic timestamp (ms)     |
-| `16`   | 3840 B | `int16` LE stereo | 960 stereo frames × 2 channels × 2 bytes = 20.0 ms at 48,000 Hz  |
+| Offset | Size           | Type              | Description                                                      |
+|--------|----------------|-------------------|------------------------------------------------------------------|
+| `0`    | 4 B            | ASCII bytes       | Magic `"SM01"` (`0x53 0x4D 0x30 0x31`)                           |
+| `4`    | 4 B            | `uint32` (BE)     | Monotonically increasing frame sequence number                   |
+| `8`    | 8 B            | `int64` (BE)      | `play_at_leader_ms` — target Leader monotonic timestamp (ms)     |
+| `16`   | `960 B` (var)  | `int16` LE stereo | Default 240 stereo frames × 2 ch × 2 B = 5.0 ms @ 48 kHz (supports `60..960` frames) |
 
-- Leader schedules `play_at_leader_ms = leader_now_ms + 250` (250 ms jitter buffer lead time) and advances by exact `20.0 ms` per frame while streaming.
+- Leader schedules `play_at_leader_ms = leader_now_ms + 250` (250 ms jitter buffer lead time) and advances by exact `5.0 ms` per packet while streaming.
 - Every playback node (Leader local output with `clock_offset = 0`, and every Follower) computes:
-  $$\text{play\_at\_local\_ms} = \text{play\_at\_leader\_ms} + \text{clock\_offset} + \text{delay\_ms}$$
-- Stale frames (`play_at_local_ms < local_now_ms - 25`) are dropped to prevent drift accumulation; micro-gaps (`> 20 ms`) are padded with zero silence frames so playback remains phase-locked to the Leader clock.
+  $$\text{expected\_leader\_ms} = \text{local\_now\_ms} - \text{clock\_offset} - \text{delay\_ms}$$
+- Nodes track `playhead_leader_ms` against `expected_leader_ms` using a continuous adaptive PLL (`±8 ms` bit-exact deadband, up to `±0.4%` smooth pitch-inaudible rate correction between `8..120 ms`, and crossfade-resync only if `|err| > 150 ms`) plus 5 ms cosine fade-out/fade-in micro-PLC on genuine packet loss.
 
 ---
 

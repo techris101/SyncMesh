@@ -2,8 +2,6 @@ package com.syncmesh.app.protocol
 
 import org.json.JSONArray
 import org.json.JSONObject
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import kotlin.math.round
 import kotlin.math.roundToInt
 
@@ -20,6 +18,10 @@ const val FRAME_SAMPLES = 960
 const val FRAME_BYTES = 3840 // 960 frames * 2 channels * 2 bytes (PCM16)
 const val HEADER_SIZE = 16
 const val PACKET_SIZE = 3856 // 16-byte SM01 header + 3840-byte payload
+const val TX_FRAME_MS = 5L
+const val TX_FRAME_SAMPLES = 240
+const val TX_FRAME_BYTES = 960 // 240 frames * 2 channels * 2 bytes (PCM16)
+const val TX_PACKET_SIZE = HEADER_SIZE + TX_FRAME_BYTES // 976 bytes (< 1472 B Wi-Fi MTU, zero IP fragmentation)
 const val LEAD_BUFFER_MS = 250L
 const val EQ_Q = 1.41
 
@@ -173,6 +175,29 @@ data class DiscoveredLeader(
     val lastSeenMs: Long = 0L
 )
 
+enum class VolumeHealth {
+    OK,
+    TOO_QUIET,
+    TOO_LOUD
+}
+
+data class NodeCalibrationAlert(
+    val nodeId: String,
+    val nodeName: String,
+    val health: VolumeHealth,
+    val deltaDb: Float,
+    val suggestedMinVol: Float,
+    val message: String
+)
+
+data class CalibrationResult(
+    val success: Boolean,
+    val summary: String,
+    val measuredDelayDeltaMs: Int = 0,
+    val alerts: List<NodeCalibrationAlert> = emptyList(),
+    val timestampMs: Long = 0L
+)
+
 data class NodeUiState(
     val id: String,
     val name: String,
@@ -184,7 +209,10 @@ data class NodeUiState(
     val dsp: DspConfig = DspConfig(),
     val rttMs: Float = 0f,
     val rmsL: Float = 0f,
-    val rmsR: Float = 0f
+    val rmsR: Float = 0f,
+    val volumeHealth: VolumeHealth = VolumeHealth.OK,
+    val calibrationTrim: Float = 1.0f,
+    val calibrationNote: String = ""
 )
 
 data class CustomPreset(
@@ -275,39 +303,63 @@ data class AudioPacket(
 }
 
 /**
- * Pack a 16-byte SM01 big-endian header + 3840-byte little-endian PCM16 stereo payload.
- * Pass a pre-allocated [outPacket] of size [PACKET_SIZE] in hot streaming loops for zero allocations.
+ * Pack a 16-byte SM01 big-endian header + little-endian PCM16 stereo payload (supports both
+ * 5 ms / 960-byte sub-MTU frames and legacy 20 ms / 3840-byte frames).
+ * Pass a pre-allocated [outPacket] in hot streaming loops for zero allocations.
  */
 fun packAudioPacket(
     seq: Long,
     playAtLeaderMs: Long,
     pcmBytes: ByteArray,
-    outPacket: ByteArray = ByteArray(PACKET_SIZE)
+    outPacket: ByteArray = ByteArray(HEADER_SIZE + pcmBytes.size.coerceIn(4, FRAME_BYTES)),
+    payloadBytes: Int = pcmBytes.size
 ): ByteArray {
-    require(outPacket.size >= PACKET_SIZE) { "outPacket must be at least $PACKET_SIZE bytes" }
+    val safePayload = payloadBytes.coerceIn(4, FRAME_BYTES)
+    val totalLen = HEADER_SIZE + safePayload
+    require(outPacket.size >= totalLen) { "outPacket must be at least $totalLen bytes" }
     outPacket[0] = PACKET_MAGIC[0]
     outPacket[1] = PACKET_MAGIC[1]
     outPacket[2] = PACKET_MAGIC[2]
     outPacket[3] = PACKET_MAGIC[3]
 
-    val bb = ByteBuffer.wrap(outPacket, 4, 12).order(ByteOrder.BIG_ENDIAN)
-    bb.putInt((seq and 0xFFFFFFFFL).toInt())
-    bb.putLong(playAtLeaderMs)
+    outPacket[4] = ((seq ushr 24) and 0xFFL).toByte()
+    outPacket[5] = ((seq ushr 16) and 0xFFL).toByte()
+    outPacket[6] = ((seq ushr 8) and 0xFFL).toByte()
+    outPacket[7] = (seq and 0xFFL).toByte()
 
-    val copyLen = minOf(pcmBytes.size, FRAME_BYTES)
+    outPacket[8] = ((playAtLeaderMs ushr 56) and 0xFFL).toByte()
+    outPacket[9] = ((playAtLeaderMs ushr 48) and 0xFFL).toByte()
+    outPacket[10] = ((playAtLeaderMs ushr 40) and 0xFFL).toByte()
+    outPacket[11] = ((playAtLeaderMs ushr 32) and 0xFFL).toByte()
+    outPacket[12] = ((playAtLeaderMs ushr 24) and 0xFFL).toByte()
+    outPacket[13] = ((playAtLeaderMs ushr 16) and 0xFFL).toByte()
+    outPacket[14] = ((playAtLeaderMs ushr 8) and 0xFFL).toByte()
+    outPacket[15] = (playAtLeaderMs and 0xFFL).toByte()
+
+    val copyLen = minOf(pcmBytes.size, safePayload)
     System.arraycopy(pcmBytes, 0, outPacket, HEADER_SIZE, copyLen)
-    if (copyLen < FRAME_BYTES) {
-        outPacket.fill(0, HEADER_SIZE + copyLen, PACKET_SIZE)
+    if (copyLen < safePayload) {
+        outPacket.fill(0, HEADER_SIZE + copyLen, totalLen)
     }
     return outPacket
 }
 
 /**
  * Zero-allocation header validation & parser for hot UDP receive loops.
- * Writes [outHeader][0] = uint32 seq as Long, [outHeader][1] = int64 playAtLeaderMs.
+ * Accepts any valid SM01 audio packet (e.g., 5 ms / 960 B or 20 ms / 3840 B PCM16 stereo).
+ * Writes [outHeader][0] = uint32 seq as Long, [outHeader][1] = int64 playAtLeaderMs,
+ * and optional [outHeader][2] = payloadBytes if outHeader.size >= 3.
  */
 fun unpackAudioHeader(data: ByteArray, length: Int, outHeader: LongArray): Boolean {
-    if (length != PACKET_SIZE || data.size < PACKET_SIZE || outHeader.size < 2) return false
+    val payloadBytes = length - HEADER_SIZE
+    if (length < HEADER_SIZE + 4 ||
+        data.size < length ||
+        payloadBytes > FRAME_BYTES ||
+        (payloadBytes and 3) != 0 ||
+        outHeader.size < 2
+    ) {
+        return false
+    }
     if (data[0] != PACKET_MAGIC[0] ||
         data[1] != PACKET_MAGIC[1] ||
         data[2] != PACKET_MAGIC[2] ||
@@ -329,6 +381,9 @@ fun unpackAudioHeader(data: ByteArray, length: Int, outHeader: LongArray): Boole
         (data[15].toLong() and 0xFFL)
     outHeader[0] = seq
     outHeader[1] = playAt
+    if (outHeader.size >= 3) {
+        outHeader[2] = payloadBytes.toLong()
+    }
     return true
 }
 
@@ -336,10 +391,11 @@ fun unpackAudioHeader(data: ByteArray, length: Int, outHeader: LongArray): Boole
  * Unpack an SM01 UDP datagram into [AudioPacket], or null if length or magic is invalid.
  */
 fun unpackAudioPacket(data: ByteArray, length: Int = data.size): AudioPacket? {
-    val header = LongArray(2)
+    val header = LongArray(3)
     if (!unpackAudioHeader(data, length, header)) return null
-    val pcm = ByteArray(FRAME_BYTES)
-    System.arraycopy(data, HEADER_SIZE, pcm, 0, FRAME_BYTES)
+    val payloadBytes = header[2].toInt()
+    val pcm = ByteArray(payloadBytes)
+    System.arraycopy(data, HEADER_SIZE, pcm, 0, payloadBytes)
     return AudioPacket(seq = header[0], playAtLeaderMs = header[1], pcmBytes = pcm)
 }
 
@@ -400,3 +456,49 @@ fun makePlayStateJson(playing: Boolean): String = JSONObject().apply {
 }.toString()
 
 fun makeSetDspJson(dsp: DspConfig): String = dsp.toSetDspJson().toString()
+
+fun makeCalibrateChirpJson(
+    durationMs: Int = 250,
+    freqStart: Int = 300,
+    freqEnd: Int = 3500,
+    gain: Float = 0.7f
+): String = JSONObject().apply {
+    put("type", "CALIBRATE")
+    put("action", "chirp")
+    put("duration_ms", durationMs.coerceIn(50, 1000))
+    put("freq_start", freqStart.coerceIn(50, 10000))
+    put("freq_end", freqEnd.coerceIn(100, 18000))
+    put("gain", round(gain.coerceIn(0.05f, 1f).toDouble() * 1000.0) / 1000.0)
+}.toString()
+
+fun makeCalibrateToneJson(
+    freqHz: Int,
+    durationMs: Int = 300,
+    gain: Float = 0.5f
+): String = JSONObject().apply {
+    put("type", "CALIBRATE")
+    put("action", "tone")
+    put("freq_hz", freqHz.coerceIn(30, 16000))
+    put("duration_ms", durationMs.coerceIn(50, 1500))
+    put("gain", round(gain.coerceIn(0.05f, 1f).toDouble() * 1000.0) / 1000.0)
+}.toString()
+
+fun makeCalibrateStopJson(): String = JSONObject().apply {
+    put("type", "CALIBRATE")
+    put("action", "stop")
+}.toString()
+
+fun makeCalibrateAckJson(
+    action: String,
+    playAtLocalMs: Long,
+    leaderEstMs: Long,
+    freqHz: Int? = null
+): String = JSONObject().apply {
+    put("type", "CALIBRATE_ACK")
+    put("action", action)
+    put("play_at_local_ms", playAtLocalMs)
+    put("leader_est_ms", leaderEstMs)
+    if (freqHz != null) {
+        put("freq_hz", freqHz)
+    }
+}.toString()

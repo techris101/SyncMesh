@@ -13,11 +13,11 @@ import os
 import sys
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from .protocol import EQ_BANDS_HZ, EQ_Q, FRAME_SAMPLES, SAMPLE_RATE, DspConfig
+from .protocol import EQ_BANDS_HZ, EQ_Q, FRAME_SAMPLES, SAMPLE_RATE, TX_FRAME_SAMPLES, DspConfig
 
 
 def _load_fast_sosfilt() -> Optional[Callable[..., Any]]:
@@ -53,10 +53,19 @@ _BUTTERWORTH_Q = 1.0 / math.sqrt(2.0)
 _LIMITER_THRESHOLD = 0.8
 _LIMITER_HEADROOM = 1.0 - _LIMITER_THRESHOLD
 
-# Precomputed raised-cosine crossfade curves for 960-sample (20ms) click-free transitions
-_FADE_IN = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, FRAME_SAMPLES, dtype=np.float32))))[:, np.newaxis]
-_FADE_OUT = 1.0 - _FADE_IN
-_LINEAR_RAMP = np.linspace(0.0, 1.0, FRAME_SAMPLES, dtype=np.float32)[:, np.newaxis]
+def _build_curves(n: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, n, dtype=np.float32))))[:, np.newaxis]
+    fade_out = (1.0 - fade_in).astype(np.float32)
+    linear_ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)[:, np.newaxis]
+    return fade_in, fade_out, linear_ramp
+
+
+# Precomputed raised-cosine crossfade & volume ramp curves for 5ms (240) and 20ms (960) frames
+_CURVES_BY_N: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {
+    TX_FRAME_SAMPLES: _build_curves(TX_FRAME_SAMPLES),
+    FRAME_SAMPLES: _build_curves(FRAME_SAMPLES),
+}
+_FADE_IN, _FADE_OUT, _LINEAR_RAMP = _CURVES_BY_N[FRAME_SAMPLES]
 
 
 def _rbj_highpass(fc: float, fs: float = SAMPLE_RATE) -> np.ndarray:
@@ -264,12 +273,16 @@ class SyncMeshDsp:
             target_vol = self._target_volume
 
         n = stereo_f32.shape[0]
+        if n == 0:
+            return stereo_f32
+        curves = _CURVES_BY_N.get(n)
         if pending is not None:
             new_chain = _FilterChain.create(pending, self._fs)
             y_old = self._active.process(stereo_f32)
             y_new = new_chain.process(stereo_f32)
-            if n == FRAME_SAMPLES:
-                y = y_old * _FADE_OUT + y_new * _FADE_IN
+            if curves is not None:
+                fade_in, fade_out, _ = curves
+                y = y_old * fade_out + y_new * fade_in
             else:
                 fade_in = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, n, dtype=np.float32))))[:, np.newaxis]
                 y = y_old * (1.0 - fade_in) + y_new * fade_in
@@ -280,8 +293,8 @@ class SyncMeshDsp:
         # Stage 4: Smooth volume ramp across the frame
         prev_vol = self._current_volume
         if abs(target_vol - prev_vol) > 1e-5:
-            if n == FRAME_SAMPLES:
-                gain = prev_vol + (target_vol - prev_vol) * _LINEAR_RAMP
+            if curves is not None:
+                gain = prev_vol + (target_vol - prev_vol) * curves[2]
             else:
                 gain = np.linspace(prev_vol, target_vol, n, dtype=np.float32)[:, np.newaxis]
             y = y * gain

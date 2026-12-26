@@ -94,6 +94,31 @@ class SyncMeshViewModel : ViewModel() {
         SyncMeshController.updateNodeVolume(nodeId, volume.coerceIn(0f, 1f))
     }
 
+    fun setMasterVolume(volume: Float) {
+        SyncMeshController.setMasterVolume(volume.coerceIn(0f, 1f))
+    }
+
+    fun adjustMasterVolumeBy(delta: Float) {
+        SyncMeshController.adjustMasterVolumeBy(delta)
+    }
+
+    fun setMasterTone(bassDb: Float, trebleDb: Float) {
+        SyncMeshController.setMasterTone(bassDb, trebleDb)
+    }
+
+    fun startRoomCalibration(context: Context) {
+        _bannerMessage.value = null
+        SyncMeshController.startRoomCalibration(context)
+    }
+
+    fun cancelRoomCalibration() {
+        SyncMeshController.cancelRoomCalibration()
+    }
+
+    fun clearCalibrationAlert(nodeId: String) {
+        SyncMeshController.clearCalibrationAlert(nodeId)
+    }
+
     fun applyPreset(
         presetId: String,
         swap21: Boolean? = null,

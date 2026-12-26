@@ -2,14 +2,15 @@ package com.syncmesh.app.network
 
 import android.util.Log
 import com.syncmesh.app.audio.SyncAudioPlayer
+import com.syncmesh.app.calibration.CalibrationSignals
 import com.syncmesh.app.protocol.AUDIO_PORT
 import com.syncmesh.app.protocol.CONTROL_PORT
 import com.syncmesh.app.protocol.DISCOVERY_PORT
 import com.syncmesh.app.protocol.DiscoveredLeader
 import com.syncmesh.app.protocol.DspConfig
-import com.syncmesh.app.protocol.FRAME_BYTES
 import com.syncmesh.app.protocol.HEADER_SIZE
 import com.syncmesh.app.protocol.PACKET_SIZE
+import com.syncmesh.app.protocol.makeCalibrateAckJson
 import com.syncmesh.app.protocol.makeHelloJson
 import com.syncmesh.app.protocol.makePingJson
 import com.syncmesh.app.protocol.nowMs
@@ -263,7 +264,7 @@ class FollowerClient(
 
         val recvBuf = ByteArray(PACKET_SIZE + 64)
         val datagram = DatagramPacket(recvBuf, recvBuf.size)
-        val header = LongArray(2)
+        val header = LongArray(3)
 
         while (udpRxRunning.get()) {
             try {
@@ -287,7 +288,7 @@ class FollowerClient(
                             playAtLeaderMs = header[1],
                             srcBytes = recvBuf,
                             offset = HEADER_SIZE,
-                            length = FRAME_BYTES
+                            length = header[2].toInt()
                         )
                     }
                 }
@@ -376,7 +377,7 @@ class FollowerClient(
                     val line = reader.readLine() ?: break
                     val trimmed = line.trim()
                     if (trimmed.isEmpty()) continue
-                    handleServerMessage(trimmed)
+                    handleServerMessage(trimmed, ::sendLine)
                 }
 
                 sessionAlive.set(false)
@@ -414,7 +415,7 @@ class FollowerClient(
         }
     }
 
-    private fun handleServerMessage(line: String) {
+    private fun handleServerMessage(line: String, sendLine: (String) -> Boolean) {
         val t4 = nowMs()
         val obj = try {
             JSONObject(line)
@@ -458,6 +459,50 @@ class FollowerClient(
                 val dsp = DspConfig.fromJson(obj)
                 audioPlayer.setDsp(dsp)
                 callbacks.onDspUpdated(dsp)
+            }
+            "CALIBRATE" -> {
+                val action = obj.optString("action", "").lowercase()
+                when (action) {
+                    "chirp" -> {
+                        val durationMs = obj.optInt("duration_ms", 250).coerceIn(50, 1000)
+                        val freqStart = obj.optInt("freq_start", 300).coerceIn(50, 10000)
+                        val freqEnd = obj.optInt("freq_end", 3500).coerceIn(100, 18000)
+                        val rawGain = obj.optDouble("gain", 0.7)
+                        val gain = if (rawGain.isFinite()) rawGain.toFloat().coerceIn(0.05f, 1f) else 0.7f
+                        lastExplicitPauseMs = nowMs()
+                        audioPlayer.setPlaying(false)
+                        callbacks.onPlayStateUpdated(false)
+                        val pcm = CalibrationSignals.generateChirpPcm16Stereo(
+                            durationMs = durationMs,
+                            freqStartHz = freqStart.toDouble(),
+                            freqEndHz = freqEnd.toDouble(),
+                            gain = gain
+                        )
+                        val playAtLocalMs = audioPlayer.playCalibrationPcm(pcm)
+                        val leaderEstMs = playAtLocalMs - clockSync.offsetMsLong
+                        sendLine(makeCalibrateAckJson("chirp", playAtLocalMs, leaderEstMs))
+                    }
+                    "tone" -> {
+                        val freqHz = obj.optInt("freq_hz", 1000).coerceIn(30, 16000)
+                        val durationMs = obj.optInt("duration_ms", 300).coerceIn(50, 1500)
+                        val rawGain = obj.optDouble("gain", 0.5)
+                        val gain = if (rawGain.isFinite()) rawGain.toFloat().coerceIn(0.05f, 1f) else 0.5f
+                        lastExplicitPauseMs = nowMs()
+                        audioPlayer.setPlaying(false)
+                        callbacks.onPlayStateUpdated(false)
+                        val pcm = CalibrationSignals.generateTonePcm16Stereo(
+                            freqHz = freqHz.toDouble(),
+                            durationMs = durationMs,
+                            gain = gain
+                        )
+                        val playAtLocalMs = audioPlayer.playCalibrationPcm(pcm)
+                        val leaderEstMs = playAtLocalMs - clockSync.offsetMsLong
+                        sendLine(makeCalibrateAckJson("tone", playAtLocalMs, leaderEstMs, freqHz))
+                    }
+                    "stop" -> {
+                        audioPlayer.stopCalibrationAudio()
+                    }
+                }
             }
             else -> {
                 // Ignore unknown message types for SM01 forward compatibility

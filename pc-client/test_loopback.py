@@ -6,8 +6,11 @@ Run with:
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
+import random
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,18 +28,31 @@ if _PC_CLIENT_DIR not in sys.path:
 from app import AppController
 from syncmesh.audio_io import AudioSourceReader, SyncAudioPlayer, list_output_devices
 from syncmesh.dsp import SyncMeshDsp
-from syncmesh.network import FollowerNode, LeaderNode
+from syncmesh.network import ClockSync, FollowerNode, LeaderNode
 from syncmesh.protocol import (
-    AUDIO_PORT,
-    CONTROL_PORT,
-    DISCOVERY_PORT,
+    FRAME_BYTES,
     FRAME_SAMPLES,
+    HEADER_SIZE,
+    PACKET_SIZE,
     SAMPLE_RATE,
+    TX_FRAME_BYTES,
+    TX_FRAME_MS,
+    TX_FRAME_SAMPLES,
+    TX_PACKET_SIZE,
     DspConfig,
+    decode_json_line,
+    encode_json_line,
+    pack_audio_packet,
     preset_2_1_boombest_woofer,
     preset_2_1_nr4017_bar,
     preset_flat,
+    unpack_audio_packet,
 )
+
+# Use dedicated alternate test ports so tests NEVER collide with a live SyncMesh PC Client on 47470..47472
+TEST_DISCOVERY_PORT = 48470
+TEST_CONTROL_PORT = 48471
+TEST_AUDIO_PORT = 48472
 
 
 def _tone_magnitude_db(signal: np.ndarray, freq_hz: float, fs: float = SAMPLE_RATE) -> float:
@@ -101,8 +117,8 @@ def _analyze_boundary_continuity(frames_i16: List[np.ndarray]) -> Tuple[float, f
 
 
 def test_1_and_2_live_loopback_and_transitions() -> dict:
-    """Real UDP 47470 discovery, TCP 47471 NTP clock sync + live SET_DSP, UDP 47472 SM01 stream."""
-    print("\n=== [1/4] Real Lead -> Follow Loopback (UDP 47470 / TCP 47471 / UDP 47472) ===")
+    """Real UDP discovery, TCP NTP clock sync + live SET_DSP, and sub-MTU 5ms UDP SM01 stream."""
+    print(f"\n=== [1/7] Real Lead -> Follow Loopback (UDP {TEST_DISCOVERY_PORT} / TCP {TEST_CONTROL_PORT} / UDP {TEST_AUDIO_PORT}) ===")
 
     leader_frames: List[bytes] = []
     follower_capture_lock = threading.Lock()
@@ -128,16 +144,16 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
         device_name="SyncMesh-Test-Leader",
         player=leader_player,
         source=leader_source,
-        discovery_port=DISCOVERY_PORT,
-        control_port=CONTROL_PORT,
-        audio_port=AUDIO_PORT,
+        discovery_port=TEST_DISCOVERY_PORT,
+        control_port=TEST_CONTROL_PORT,
+        audio_port=TEST_AUDIO_PORT,
         beacon_loopback=True,
     )
     follower = FollowerNode(
         device_name="SyncMesh-Test-Follower",
         player=follower_player,
-        discovery_port=DISCOVERY_PORT,
-        udp_audio_port=AUDIO_PORT,
+        discovery_port=TEST_DISCOVERY_PORT,
+        udp_audio_port=TEST_AUDIO_PORT,
         platform="windows",
     )
 
@@ -145,7 +161,7 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
         follower.start()
         leader.start()
 
-        # 1. Verify UDP 47470 discovery beacon
+        # 1. Verify UDP discovery beacon
         discovered = []
         deadline = time.monotonic() + 3.5
         while time.monotonic() < deadline:
@@ -155,15 +171,15 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
             time.sleep(0.05)
 
         assert any(d["name"] == "SyncMesh-Test-Leader" for d in discovered), (
-            f"UDP 47470 discovery failed! Saw: {discovered}"
+            f"UDP {TEST_DISCOVERY_PORT} discovery failed! Saw: {discovered}"
         )
         disc_entry = next(d for d in discovered if d["name"] == "SyncMesh-Test-Leader")
-        assert disc_entry["tcp_port"] == CONTROL_PORT
-        assert disc_entry["udp_port"] == AUDIO_PORT
-        print(f"  [OK] UDP 47470 discovered Leader '{disc_entry['name']}' at {disc_entry['ip']}")
+        assert disc_entry["tcp_port"] == TEST_CONTROL_PORT
+        assert disc_entry["udp_port"] == TEST_AUDIO_PORT
+        print(f"  [OK] UDP {TEST_DISCOVERY_PORT} discovered Leader '{disc_entry['name']}' at {disc_entry['ip']}")
 
-        # 2. Connect TCP 47471 and verify NTP 4-timestamp clock sync
-        follower.connect("127.0.0.1", CONTROL_PORT)
+        # 2. Connect TCP and verify NTP 4-timestamp clock sync
+        follower.connect("127.0.0.1", TEST_CONTROL_PORT)
         deadline = time.monotonic() + 4.0
         f_status = {}
         while time.monotonic() < deadline:
@@ -172,11 +188,11 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
                 break
             time.sleep(0.05)
 
-        assert f_status.get("connected"), f"TCP 47471 failed to connect: {f_status}"
+        assert f_status.get("connected"), f"TCP {TEST_CONTROL_PORT} failed to connect: {f_status}"
         assert f_status.get("clock_samples", 0) >= 5, f"Clock sync incomplete: {f_status}"
         clock_offset_ms = float(f_status["clock_offset_ms"])
         rtt_ms = float(f_status["rtt_ms"])
-        print(f"  [OK] TCP 47471 NTP Clock Sync: offset = {clock_offset_ms:+.2f} ms, min RTT = {rtt_ms:.2f} ms ({f_status['clock_samples']} samples)")
+        print(f"  [OK] TCP {TEST_CONTROL_PORT} NTP Clock Sync: offset = {clock_offset_ms:+.2f} ms, min RTT = {rtt_ms:.2f} ms ({f_status['clock_samples']} samples)")
         assert abs(clock_offset_ms) < 5.0, f"Clock offset {clock_offset_ms} ms exceeds 5.0 ms limit!"
         assert rtt_ms < 10.0, f"RTT {rtt_ms} ms exceeds 10.0 ms limit!"
 
@@ -247,7 +263,7 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
         drops_during = post_stats["dropped_late"] - pre_stats["dropped_late"]
         silence_during = post_stats["silence_frames"] - pre_stats["silence_frames"]
         print(
-            f"  [OK] Streamed {post_stats['played_frames']} frames over UDP 47472 "
+            f"  [OK] Streamed {post_stats['played_frames']} frames over UDP {TEST_AUDIO_PORT} "
             f"(drops during transitions={drops_during}, underruns={silence_during})"
         )
         assert drops_during == 0, f"Unexpected dropped frames during streaming: {drops_during}"
@@ -365,7 +381,7 @@ def test_1_and_2_live_loopback_and_transitions() -> dict:
 
 def test_3_dsp_math_and_file_source() -> dict:
     """Exact verification of crossover, phase invert, channel routing, tanh limiter, and WAV resampler."""
-    print("\n=== [2/4] Exact DSP Math (Crossover, Phase, Routing, Limiter) & File Resampling ===")
+    print("\n=== [2/7] Exact DSP Math (Crossover, Phase, Routing, Limiter) & File Resampling ===")
 
     # 1. Pure HP 130 Hz & Pure LP 250 Hz on 60 Hz + 3000 Hz dual-tone
     n_frames = 25
@@ -510,7 +526,7 @@ def test_3_dsp_math_and_file_source() -> dict:
 
 def test_4_app_controller_and_devices() -> dict:
     """Verify AppController contract, device enumeration, and preset save/load/delete."""
-    print("\n=== [3/4] AppController Contract & Windows Audio Devices ===")
+    print("\n=== [3/7] AppController Contract & Windows Audio Devices ===")
     devs = list_output_devices(reinit=False)
     print(f"  [OK] Enumerated {len(devs)} Windows output devices:")
     for d in devs[:6]:
@@ -549,7 +565,7 @@ def test_4_app_controller_and_devices() -> dict:
 
 def test_5_process_ram_under_60mb() -> dict:
     """Spawn a standalone SyncMesh PC Client subprocess (with Web UI) and measure real Windows Working Set."""
-    print("\n=== [4/4] Standalone PC Client Process RAM Benchmark (< 60 MB Working Set) ===")
+    print("\n=== [7/7] Standalone PC Client Process RAM Benchmark (< 60 MB Working Set) ===")
 
     probe_code = r"""
 import ctypes, ctypes.wintypes as wt, json, os, sys, time, urllib.request
@@ -649,16 +665,407 @@ print(json.dumps(mem))
     return result
 
 
+def test_6_sub_mtu_and_clocksync_slewing() -> dict:
+    """Verify sub-MTU 5ms SM01 packet codec + ClockSync startup lock, RTT outlier rejection, & slewing."""
+    print("\n=== [4/7] Sub-MTU 5ms SM01 Packets & ClockSync Smooth Slewing ===")
+
+    # 1. Sub-MTU 5ms (240 samples -> 960B payload -> 976B total < 1472B MTU) & legacy 20ms (3856B)
+    assert TX_FRAME_MS == 5 and TX_FRAME_SAMPLES == 240 and TX_FRAME_BYTES == 960
+    assert TX_PACKET_SIZE == 976 and TX_PACKET_SIZE < 1472
+    assert PACKET_SIZE == 3856
+
+    pcm_5ms = bytes(range(256)) * 3 + bytes(range(192))  # 960 bytes
+    pkt_5ms = pack_audio_packet(42, 123456789, pcm_5ms)
+    assert len(pkt_5ms) == TX_PACKET_SIZE == 976
+    u_seq, u_ts, u_pcm = unpack_audio_packet(pkt_5ms)
+    assert u_seq == 42 and u_ts == 123456789 and u_pcm == pcm_5ms
+
+    pcm_20ms = b"\x11\x22\x33\x44" * FRAME_SAMPLES  # 3840 bytes
+    pkt_20ms = pack_audio_packet(99, 987654321, pcm_20ms)
+    assert len(pkt_20ms) == PACKET_SIZE == 3856
+    u_seq2, u_ts2, u_pcm2 = unpack_audio_packet(pkt_20ms)
+    assert u_seq2 == 99 and u_ts2 == 987654321 and u_pcm2 == pcm_20ms
+
+    # Invalid packet sizes & magic rejected
+    assert unpack_audio_packet(b"SM01" + b"\x00" * 16) is None  # too short
+    assert unpack_audio_packet(b"BAD!" + b"\x00" * (TX_PACKET_SIZE - 4)) is None  # bad magic
+    assert unpack_audio_packet(pkt_5ms + b"\x00") is None  # not multiple of 4 bytes
+    print(f"  [OK] SM01 Packet Codec: 5ms TX = {len(pkt_5ms)} B (<1472 MTU), legacy 20ms = {len(pkt_20ms)} B")
+
+    # 2. ClockSync startup lock, RTT outlier rejection, smooth slewing (<= 1.5ms/step), & >200ms re-anchor
+    cs = ClockSync()
+    # Initial 5-ping startup burst with true offset = +1000.0 ms, one noisy ping (RTT=30ms)
+    burst = [
+        (1000.0, 10.0, 11.0, 1031.0),  # RTT=30, offset=1005
+        (2000.0, 1001.0, 1002.0, 2005.0),  # RTT=4, offset=1001
+        (3000.0, 2001.0, 2002.0, 3003.0),  # RTT=2, offset=1000 (min RTT!)
+        (4000.0, 3001.0, 3002.0, 4007.0),  # RTT=6, offset=1002
+        (5000.0, 4001.0, 4002.0, 5004.0),  # RTT=3, offset=1000.5
+    ]
+    for t1, t2, t3, t4 in burst:
+        cs.add_sample(t1, t2, t3, t4)
+    locked_off = cs.offset_ms
+    assert abs(locked_off - 1000.0) < 0.01, f"Startup burst should lock to min-RTT sample 1000.0, got {locked_off}"
+
+    # Post-lock RTT outlier (RTT = 60 ms > min_rtt + 25 ms) with huge fake offset shift (+1040 ms) -> MUST BE REJECTED!
+    cs.add_sample(6000.0, 5000.0, 5001.0, 6061.0)  # RTT=60, offset=1030
+    assert abs(cs.offset_ms - locked_off) == 0.0, f"RTT outlier shifted offset from {locked_off} to {cs.offset_ms}!"
+
+    # Post-lock valid sample with shifted offset (+1030 ms, RTT=3ms) -> MUST slew smoothly <= 1.5 ms per step!
+    prev = cs.offset_ms
+    max_step = 0.0
+    for k in range(12):
+        t1 = 7000.0 + k * 1000.0
+        # Offset = +1030, RTT = 3 ms
+        t2 = t1 - 1030.0 + 1.0
+        t3 = t2 + 1.0
+        t4 = t1 + 4.0
+        cs.add_sample(t1, t2, t3, t4)
+        step = abs(cs.offset_ms - prev)
+        max_step = max(max_step, step)
+        assert step <= 1.5001, f"ClockSync jumped by {step:.3f} ms (> 1.5 ms max slew)!"
+        prev = cs.offset_ms
+    assert cs.offset_ms > 1005.0, f"ClockSync failed to slew toward new offset: {cs.offset_ms}"
+
+    # Re-anchor jump (>200 ms drift) -> MUST snap immediately!
+    cs.add_sample(20000.0, 18500.0, 18501.0, 20003.0)  # RTT=2, offset=1501
+    assert abs(cs.offset_ms - 1501.0) < 1.0, f"ClockSync failed to re-anchor on >200ms drift: {cs.offset_ms}"
+    print(f"  [OK] ClockSync: startup lock={locked_off:.1f}ms, outlier jump=0.00ms, max slew={max_step:.2f}ms/step (<=1.5ms), re-anchor=OK")
+    return {"tx_packet_bytes": len(pkt_5ms), "clock_max_slew_ms": max_step}
+
+
+def test_7_wasapi_44100_jitter_loss_pll_stress() -> dict:
+    """44.1 kHz variable-callback (441/448/512) + ±15ms Wi-Fi jitter + 2% packet loss + PLL + Live Device 15."""
+    print("\n=== [5/7] 44.1 kHz Variable-Callback + +-15ms Jitter + 2% Loss + PLL Stress Test ===")
+
+    rng = random.Random(20261226)
+    hw_sr = 44100
+    freq_hz = 440.0
+    amp = 0.45
+    duration_sec = 3.0
+    n_packets = int(duration_sec * 1000 // TX_FRAME_MS)  # 600 packets of 5 ms (240 samples each)
+    lead_ms = 250.0
+    base_leader_ms = 10_000.0
+
+    # Pre-generate 600 timestamped 5 ms packets with random ±15 ms arrival jitter & 2% packet loss
+    schedule: List[Tuple[float, int, int, bytes]] = []
+    dropped_sim = 0
+    for seq in range(n_packets):
+        play_at_leader = int(round(base_leader_ms + seq * TX_FRAME_MS))
+        # Keep first 10 packets lossless so initial lock-in is deterministic; apply 2% loss across rest
+        if seq >= 10 and rng.random() < 0.02:
+            dropped_sim += 1
+            continue
+        t = (seq * TX_FRAME_SAMPLES + np.arange(TX_FRAME_SAMPLES, dtype=np.float64)) / float(SAMPLE_RATE)
+        s = amp * np.sin(2.0 * math.pi * freq_hz * t)
+        stereo = np.column_stack((s, s))
+        pcm_bytes = np.rint(np.clip(stereo, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        # Packet sent at play_at_leader - lead_ms, arrives with ±15 ms Wi-Fi jitter
+        arrive_local_ms = (play_at_leader - lead_ms) + rng.uniform(-15.0, 15.0)
+        schedule.append((arrive_local_ms, seq, play_at_leader, pcm_bytes))
+    schedule.sort(key=lambda item: item[0])
+
+    player = SyncAudioPlayer(playing=True, dsp_config=DspConfig(limiter=True), volume=1.0)
+    player.set_clock_offset(0.0)
+
+    # Simulate realistic variable WASAPI 44.1 kHz callbacks (mostly 441 = 10ms, plus 448 & 512)
+    # plus +60 ppm crystal mismatch (hw clock slightly slower/faster than leader)
+    cb_pattern = [441, 441, 448, 441, 512, 441, 441, 441]
+    crystal_ppm = 60.0  # +60 ppm crystal clock skew
+    sim_local_ms = base_leader_ms - lead_ms - 10.0
+    end_local_ms = base_leader_ms + duration_sec * 1000.0 - 80.0
+
+    sched_idx = 0
+    cb_idx = 0
+    locked_started = False
+    pre_lock_silence = 0
+    zero_callbacks_after_lock = 0
+    rendered_chunks: List[np.ndarray] = []
+    cb_boundaries: List[int] = []
+    pll_min = 1.0
+    pll_max = 1.0
+    total_samples_so_far = 0
+
+    while sim_local_ms < end_local_ms:
+        # Deliver all packets that have arrived by sim_local_ms
+        while sched_idx < len(schedule) and schedule[sched_idx][0] <= sim_local_ms:
+            _, seq, play_at_leader, pcm_bytes = schedule[sched_idx]
+            player.enqueue_frame(seq, play_at_leader, pcm_bytes)
+            sched_idx += 1
+
+        # Apply subtle smooth clock_offset oscillation (+-6ms) to test deadband + PLL smoothness
+        elapsed_s = max(0.0, (sim_local_ms - base_leader_ms) / 1000.0)
+        if elapsed_s > 0.5:
+            # Introduce a smooth 18 ms drift so PLL actively engages and glides back
+            player.set_clock_offset(18.0 * math.sin(2.0 * math.pi * 0.25 * (elapsed_s - 0.5)))
+
+        frames = cb_pattern[cb_idx % len(cb_pattern)]
+        cb_idx += 1
+        out_f32 = player.render_float32(frames, hw_sr, sim_local_ms)
+
+        st = player.get_stats()
+        pll_min = min(pll_min, st["pll_rate"])
+        pll_max = max(pll_max, st["pll_rate"])
+
+        has_audio = bool(np.any(np.abs(out_f32) > 1e-5))
+        if not locked_started:
+            if has_audio:
+                locked_started = True
+                pre_lock_silence = st["silence_frames"]
+                rendered_chunks.append(out_f32)
+                total_samples_so_far += frames
+        else:
+            if not has_audio:
+                zero_callbacks_after_lock += 1
+            cb_boundaries.append(total_samples_so_far - 1)
+            rendered_chunks.append(out_f32)
+            total_samples_so_far += frames
+
+        # Advance local clock by exact hardware callback duration with +60 ppm crystal skew
+        sim_local_ms += (frames * 1000.0 / float(hw_sr)) * (1.0 + crystal_ppm * 1e-6)
+
+    post_stats = player.get_stats()
+    silence_after_lock = post_stats["silence_frames"] - pre_lock_silence
+    assert locked_started and len(rendered_chunks) > 200, "Stress test never locked into audio stream!"
+    assert zero_callbacks_after_lock == 0, f"Detected {zero_callbacks_after_lock} all-zero silence callbacks after lock!"
+    assert silence_after_lock == 0, f"Detected {silence_after_lock} silence underrun frames after lock!"
+
+    cat = np.vstack(rendered_chunks)[:, 0].astype(np.float64)
+    # 1. Verify exact 440 Hz pitch at 44,100 Hz (proving NO 2x speed-up bug on frames=441!)
+    settled = cat[hw_sr // 4 : hw_sr * 2]
+    mag_440 = _tone_magnitude_db(settled, 440.0, fs=hw_sr)
+    mag_880 = _tone_magnitude_db(settled, 880.0, fs=hw_sr)
+    assert mag_440 > -10.0, f"Expected strong 440 Hz tone at 44.1 kHz, got {mag_440:.2f} dBFS"
+    assert (mag_440 - mag_880) > 25.0, f"440 Hz pitch distorted! 440Hz={mag_440:.2f} dB vs 880Hz={mag_880:.2f} dB"
+
+    # 2. Verify zero clicks/pops across variable callback boundaries AND across all 2% packet-loss PLC recoveries
+    d1 = np.abs(np.diff(cat))
+    d2 = np.abs(np.diff(cat, n=2))
+    max_d1 = float(np.max(d1))
+    max_d2 = float(np.max(d2))
+    # Normal 440Hz sine @ 44.1kHz, amp=0.45 has theoretical max|d1| = 0.45 * 2*pi*440/44100 = 0.0282
+    assert max_d1 < 0.06, f"Click detected in 44.1kHz stress output! max|d1|={max_d1:.5f}"
+    assert max_d2 < 0.04, f"Click/pop detected in 44.1kHz stress output! max|d2|={max_d2:.5f}"
+    assert 0.996 <= pll_min <= 1.0 and 1.0 <= pll_max <= 1.004, f"PLL rate out of [0.996, 1.004]: [{pll_min}, {pll_max}]"
+
+    print(
+        f"  [OK] 44.1kHz Variable-CB Stress ({len(rendered_chunks)} CBs, {dropped_sim} dropped pkts / 2% loss, "
+        f"PLC={post_stats['plc_frames']}, silence_dropouts={silence_after_lock}, zero_CBs={zero_callbacks_after_lock}):"
+    )
+    print(
+        f"       440Hz={mag_440:.2f} dBFS (880Hz={mag_880:.2f} dBFS), "
+        f"max|d1|={max_d1:.5f}, max|d2|={max_d2:.5f}, PLL=[{pll_min:.5f}, {pll_max:.5f}]"
+    )
+
+    # 3. Live Hardware WASAPI Device 15 ('Headphones (NR-4017)') open check if connected
+    hw_checked = False
+    hw_sr_opened = 0
+    devs = list_output_devices(reinit=False)
+    nr_dev = next((d for d in devs if d["id"] == 15 and "wasapi" in d["hostapi"].lower()), None)
+    if nr_dev is None:
+        nr_dev = next((d for d in devs if "nr-4017" in d["name"].lower() and "wasapi" in d["hostapi"].lower()), None)
+    if nr_dev is not None:
+        hw_player = SyncAudioPlayer(device_id=nr_dev["id"], playing=False)
+        try:
+            hw_player.start()
+            time.sleep(0.18)
+            hw_st = hw_player.get_stats()
+            assert hw_st["stream_active"] is True, f"Device {nr_dev['id']} failed to activate: {hw_st}"
+            assert hw_st["stream_error"] is None, f"Device {nr_dev['id']} reported stream_error: {hw_st['stream_error']}"
+            hw_sr_opened = int(hw_st["hw_samplerate"])
+            hw_checked = True
+            print(
+                f"  [OK] Live HW WASAPI Device {nr_dev['id']} ('{nr_dev['name']}'): "
+                f"stream_active=True, stream_error=None, hw_samplerate={hw_sr_opened} Hz"
+            )
+        finally:
+            hw_player.stop()
+
+    return {
+        "dropped_sim": dropped_sim,
+        "plc_frames": post_stats["plc_frames"],
+        "silence_after_lock": silence_after_lock,
+        "zero_callbacks_after_lock": zero_callbacks_after_lock,
+        "mag_440_db": mag_440,
+        "max_d1": max_d1,
+        "max_d2": max_d2,
+        "pll_min": pll_min,
+        "pll_max": pll_max,
+        "hw_device15_checked": hw_checked,
+        "hw_device15_sr": hw_sr_opened,
+    }
+
+
+def test_8_calibrate_receiver_e2e() -> dict:
+    """End-to-end TCP CALIBRATE (chirp / tone / stop) -> CALIBRATE_ACK + EQ-bypassed 44.1kHz render."""
+    print("\n=== [6/7] Acoustic Calibration Receiver (CALIBRATE / CALIBRATE_ACK) ===")
+
+    # Spin up a minimal mock TCP Leader server to send CALIBRATE commands and capture CALIBRATE_ACKs
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    srv_port = srv.getsockname()[1]
+
+    acks: List[dict] = []
+    client_holder: List[socket.socket] = []
+    srv_stop = threading.Event()
+
+    def _mock_leader() -> None:
+        srv.settimeout(0.5)
+        conn = None
+        while not srv_stop.is_set():
+            try:
+                conn, _ = srv.accept()
+                break
+            except socket.timeout:
+                continue
+        if conn is None:
+            return
+        client_holder.append(conn)
+        conn.settimeout(0.1)
+        buf = bytearray()
+        while not srv_stop.is_set():
+            try:
+                chunk = conn.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while b"\n" in buf:
+                idx = buf.index(b"\n")
+                line = bytes(buf[:idx])
+                del buf[: idx + 1]
+                msg = decode_json_line(line)
+                if not msg:
+                    continue
+                if msg.get("type") == "PING":
+                    from syncmesh.protocol import now_ms
+
+                    t2 = now_ms()
+                    conn.sendall(
+                        encode_json_line(
+                            {"type": "PONG", "seq": msg.get("seq", 0), "t1": msg.get("t1", 0), "t2": t2, "t3": now_ms()}
+                        )
+                    )
+                elif msg.get("type") == "CALIBRATE_ACK":
+                    acks.append(msg)
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    th = threading.Thread(target=_mock_leader, daemon=True)
+    th.start()
+
+    # Configure Follower with heavy LP 250 Hz Woofer EQ AND playing=False (paused!)
+    player = SyncAudioPlayer(
+        dsp_config=preset_2_1_boombest_woofer(250.0),
+        volume=0.8,
+        playing=False,
+        virtual_sink=lambda pcm, ts: None,
+    )
+    follower = FollowerNode(
+        device_name="Cal-Test-Follower",
+        player=player,
+        discovery_port=TEST_DISCOVERY_PORT + 10,
+        udp_audio_port=TEST_AUDIO_PORT + 10,
+        platform="windows",
+    )
+    try:
+        # Don't run virtual_pacing_loop so we deterministically pull calibration audio ourselves
+        follower._running = True
+        follower.connect("127.0.0.1", srv_port)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if client_holder and follower.get_status()["clock_samples"] >= 3:
+                break
+            time.sleep(0.03)
+        assert client_holder, "Mock leader never accepted Follower connection"
+        conn = client_holder[0]
+
+        # 1. Send CALIBRATE chirp (250ms, 300->3500 Hz, gain=0.7)
+        conn.sendall(
+            encode_json_line(
+                {"type": "CALIBRATE", "action": "chirp", "duration_ms": 250, "freq_start": 300, "freq_end": 3500, "gain": 0.7}
+            )
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(a.get("action") == "chirp" for a in acks):
+            time.sleep(0.02)
+        chirp_ack = next((a for a in acks if a.get("action") == "chirp"), None)
+        assert chirp_ack is not None, f"Missing CALIBRATE_ACK for chirp! Got: {acks}"
+        assert "play_at_local_ms" in chirp_ack and "leader_est_ms" in chirp_ack
+
+        # Render chirp at 44.1 kHz (250 ms = ~11025 samples in 441-sample callbacks) even though playing=False & LP=250Hz!
+        chirp_blocks = [player.render_float32(441, 44100) for _ in range(26)]
+        chirp_sig = np.vstack(chirp_blocks)[:, 0]
+        chirp_peak = float(np.max(np.abs(chirp_sig)))
+        # Expected peak ~ 0.7 * 0.8 (volume) = 0.56
+        assert 0.45 < chirp_peak < 0.65, f"Unexpected chirp peak (gain=0.7 * vol=0.8): {chirp_peak}"
+
+        # 2. Send CALIBRATE tone (2000 Hz, 300ms, gain=0.5) -> verify 2000 Hz bypasses LP 250 Hz EQ!
+        conn.sendall(
+            encode_json_line(
+                {"type": "CALIBRATE", "action": "tone", "freq_hz": 2000.0, "duration_ms": 300, "gain": 0.5}
+            )
+        )
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not any(a.get("action") == "tone" for a in acks):
+            time.sleep(0.02)
+        tone_ack = next((a for a in acks if a.get("action") == "tone"), None)
+        assert tone_ack is not None and abs(float(tone_ack.get("freq_hz", 0.0)) - 2000.0) < 0.1
+
+        tone_blocks = [player.render_float32(441, 44100) for _ in range(32)]
+        tone_sig = np.vstack(tone_blocks)[:, 0].astype(np.float64)
+        mag_2k = _tone_magnitude_db(tone_sig[1500:11000], 2000.0, fs=44100)
+        # Expected amp = 0.5 * 0.8 = 0.40 -> -7.96 dBFS (if LP 250Hz weren't bypassed, 2kHz would be < -40 dBFS!)
+        assert mag_2k > -12.0, f"CALIBRATE tone 2000 Hz was attenuated by EQ! mag={mag_2k:.2f} dBFS"
+
+        # 3. Send CALIBRATE chirp then immediate CALIBRATE stop -> output must be silent!
+        conn.sendall(encode_json_line({"type": "CALIBRATE", "action": "chirp", "duration_ms": 500}))
+        time.sleep(0.05)
+        conn.sendall(encode_json_line({"type": "CALIBRATE", "action": "stop"}))
+        time.sleep(0.08)
+        stopped_out = player.render_float32(441, 44100)
+        assert float(np.max(np.abs(stopped_out))) == 0.0, "CALIBRATE stop did not clear calibration buffer!"
+
+        print(
+            f"  [OK] CALIBRATE E2E: chirp ACK + 44.1kHz peak={chirp_peak:.3f}, "
+            f"2kHz tone ACK + EQ-bypassed={mag_2k:.2f} dBFS, stop=silent"
+        )
+        return {"chirp_peak": chirp_peak, "tone_2khz_db": mag_2k}
+    finally:
+        srv_stop.set()
+        follower.disconnect()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        th.join(timeout=1.5)
+
+
 def main() -> int:
     m1 = test_1_and_2_live_loopback_and_transitions()
     m2 = test_3_dsp_math_and_file_source()
     m3 = test_4_app_controller_and_devices()
+    m6 = test_6_sub_mtu_and_clocksync_slewing()
+    m7 = test_7_wasapi_44100_jitter_loss_pll_stress()
+    m8 = test_8_calibrate_receiver_e2e()
     m4 = test_5_process_ram_under_60mb()
 
     print("\n================ SYNCMESH TEST SUMMARY ================")
-    print(f"  Clock Offset : {m1['clock_offset_ms']:+.2f} ms  (target < 5.0 ms)")
+    print(f"  Sub-MTU UDP  : {m6['tx_packet_bytes']} B (< 1472 B Wi-Fi MTU, 5ms frames)")
+    print(f"  Clock Offset : {m1['clock_offset_ms']:+.2f} ms  (target < 5.0 ms, max slew {m6['clock_max_slew_ms']:.2f} ms)")
     print(f"  Min RTT      : {m1['rtt_ms']:.2f} ms  (target < 10.0 ms)")
     print(f"  440Hz Clicks : boundary max |d2| = {m1['sine440_boundary_d2']:.5f} (interior = {m1['sine440_interior_d2']:.5f})")
+    print(f"  44.1k Stress : 0 dropouts, 0 zero-CBs, {m7['plc_frames']} PLC recoveries, max|d2|={m7['max_d2']:.5f}, PLL=[{m7['pll_min']:.4f},{m7['pll_max']:.4f}]")
+    if m7["hw_device15_checked"]:
+        print(f"  Live Dev 15  : WASAPI NR-4017 opened @ {m7['hw_device15_sr']} Hz (stream_active=True, error=None)")
+    print(f"  CALIBRATE    : chirp peak={m8['chirp_peak']:.3f}, 2kHz tone={m8['tone_2khz_db']:.2f} dBFS (EQ bypassed)")
     print(f"  HP 130 Hz    : 60 Hz attenuated by -{m2['hp_60hz_atten_db']:.2f} dB")
     print(f"  LP 250 Hz    : 3 kHz attenuated by -{m2['lp_3khz_atten_db']:.2f} dB")
     print(f"  Soft Limiter : +12dB peak = {m2['limiter_peak']:.6f} (in [-1,1]), +6dB knee = {m2['limiter_knee_peak']:.5f}")

@@ -5,8 +5,11 @@ import com.syncmesh.app.protocol.AUDIO_PORT
 import com.syncmesh.app.protocol.CONTROL_PORT
 import com.syncmesh.app.protocol.DISCOVERY_PORT
 import com.syncmesh.app.protocol.DspConfig
+import com.syncmesh.app.protocol.FRAME_BYTES
+import com.syncmesh.app.protocol.HEADER_SIZE
 import com.syncmesh.app.protocol.NodeUiState
 import com.syncmesh.app.protocol.PACKET_SIZE
+import com.syncmesh.app.protocol.VolumeHealth
 import com.syncmesh.app.protocol.makeBeaconJson
 import com.syncmesh.app.protocol.makePlayStateJson
 import com.syncmesh.app.protocol.makePongJson
@@ -44,8 +47,11 @@ class LeaderServer(
     private val leaderName: String,
     private val initialPlayingProvider: () -> Boolean,
     private val initialFollowerDspProvider: (followerIndex: Int) -> DspConfig,
+    private val initialFollowerVolumeProvider: () -> Float = { 1.0f },
+    private val dspTiltApplier: (DspConfig) -> DspConfig = { it },
     private val onFollowersChanged: () -> Unit,
-    private val onError: (String) -> Unit = {}
+    private val onError: (String) -> Unit = {},
+    private val onCalibrateAck: (nodeId: String, action: String, leaderEstMs: Long, freqHz: Int?) -> Unit = { _, _, _, _ -> }
 ) {
     class FollowerSession(
         val id: String,
@@ -63,8 +69,12 @@ class LeaderServer(
         @Volatile var udpTarget: InetSocketAddress = InetSocketAddress(ip, AUDIO_PORT)
         @Volatile var delayMs: Int = 0
         @Volatile var volume: Float = 1.0f
+        @Volatile var baseDsp: DspConfig = DspConfig()
         @Volatile var dsp: DspConfig = DspConfig()
         @Volatile var rttMs: Float = 0f
+        @Volatile var volumeHealth: VolumeHealth = VolumeHealth.OK
+        @Volatile var calibrationTrim: Float = 1.0f
+        @Volatile var calibrationNote: String = ""
 
         init {
             writerThread = Thread({
@@ -134,13 +144,19 @@ class LeaderServer(
             dsp = dsp,
             rttMs = rttMs,
             rmsL = 0f,
-            rmsR = 0f
+            rmsR = 0f,
+            volumeHealth = volumeHealth,
+            calibrationTrim = calibrationTrim,
+            calibrationNote = calibrationNote
         )
     }
 
     private val running = AtomicBoolean(false)
     private val sessionSeq = AtomicInteger(0)
     private val sessions = ConcurrentHashMap<String, FollowerSession>()
+
+    @Volatile
+    var calibrateAckListener: ((nodeId: String, action: String, leaderEstMs: Long, freqHz: Int?) -> Unit)? = null
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var audioSocket: DatagramSocket? = null
@@ -221,22 +237,34 @@ class LeaderServer(
         onFollowersChanged()
     }
 
-    fun broadcastAudioFrame(seq: Long, playAtLeaderMs: Long, pcmBytes: ByteArray) {
+    fun broadcastAudioFrame(
+        seq: Long,
+        playAtLeaderMs: Long,
+        pcmBytes: ByteArray,
+        payloadBytes: Int = pcmBytes.size
+    ) {
         val sock = audioSocket ?: return
         if (!running.get() || sessions.isEmpty()) return
+        val safePayload = payloadBytes.coerceIn(4, FRAME_BYTES)
+        val packetLen = HEADER_SIZE + safePayload
 
         synchronized(audioSendLock) {
-            packAudioPacket(seq, playAtLeaderMs, pcmBytes, audioPacketBuf)
+            packAudioPacket(seq, playAtLeaderMs, pcmBytes, audioPacketBuf, safePayload)
             for (session in sessions.values) {
                 try {
                     audioDatagram.socketAddress = session.udpTarget
-                    audioDatagram.setData(audioPacketBuf, 0, PACKET_SIZE)
+                    audioDatagram.setData(audioPacketBuf, 0, packetLen)
                     sock.send(audioDatagram)
                 } catch (_: Throwable) {
                     // Ignore transient per-peer UDP errors so other peers keep streaming smoothly
                 }
             }
         }
+    }
+
+    fun sendCalibrate(nodeId: String, json: String): Boolean {
+        val session = sessions[nodeId] ?: return false
+        return session.sendLine(json)
     }
 
     fun broadcastPlayState(playing: Boolean) {
@@ -254,31 +282,98 @@ class LeaderServer(
         onFollowersChanged()
     }
 
-    fun updateVolume(nodeId: String, volume: Float) {
+    fun updateVolume(nodeId: String, volume: Float, masterVolume: Float = 1.0f) {
         val clamped = volume.coerceIn(0f, 1f)
         val session = sessions[nodeId] ?: return
         session.volume = clamped
+        session.calibrationTrim = if (masterVolume > 0.05f) {
+            (clamped / masterVolume).coerceIn(0f, 1f)
+        } else {
+            clamped
+        }
         session.sendLine(makeSetVolumeJson(clamped))
         onFollowersChanged()
     }
 
-    fun updateDsp(nodeId: String, dsp: DspConfig) {
-        val norm = dsp.normalized()
+    fun applyMasterVolume(masterVolume: Float) {
+        val master = masterVolume.coerceIn(0f, 1f)
+        for (session in sessions.values) {
+            val effective = (master * session.calibrationTrim).coerceIn(0f, 1f)
+            session.volume = effective
+            session.sendLine(makeSetVolumeJson(effective))
+        }
+        onFollowersChanged()
+    }
+
+    fun updateCalibrationResult(
+        nodeId: String,
+        delayMs: Int,
+        trim: Float,
+        masterVolume: Float,
+        health: VolumeHealth,
+        note: String,
+        newBaseDsp: DspConfig
+    ) {
         val session = sessions[nodeId] ?: return
-        session.dsp = norm
-        session.sendLine(makeSetDspJson(norm))
+        val clampedDelay = delayMs.coerceIn(-300, 300)
+        val clampedTrim = trim.coerceIn(0.1f, 1f)
+        val effectiveVol = (masterVolume * clampedTrim).coerceIn(0f, 1f)
+        val normBase = newBaseDsp.normalized()
+        val effectiveDsp = dspTiltApplier(normBase).normalized()
+
+        session.delayMs = clampedDelay
+        session.calibrationTrim = clampedTrim
+        session.volume = effectiveVol
+        session.volumeHealth = health
+        session.calibrationNote = note
+        session.baseDsp = normBase
+        session.dsp = effectiveDsp
+
+        session.sendLine(makeSetDelayJson(clampedDelay))
+        session.sendLine(makeSetVolumeJson(effectiveVol))
+        session.sendLine(makeSetDspJson(effectiveDsp))
+        onFollowersChanged()
+    }
+
+    fun clearCalibrationAlert(nodeId: String) {
+        val session = sessions[nodeId] ?: return
+        session.volumeHealth = VolumeHealth.OK
+        session.calibrationNote = ""
+        onFollowersChanged()
+    }
+
+    fun updateDsp(nodeId: String, effectiveDsp: DspConfig, baseDsp: DspConfig = effectiveDsp) {
+        val normEff = effectiveDsp.normalized()
+        val normBase = baseDsp.normalized()
+        val session = sessions[nodeId] ?: return
+        session.baseDsp = normBase
+        session.dsp = normEff
+        session.sendLine(makeSetDspJson(normEff))
+        onFollowersChanged()
+    }
+
+    fun applyMasterToneToAllFollowers() {
+        for (session in sessions.values) {
+            val eff = dspTiltApplier(session.baseDsp).normalized()
+            session.dsp = eff
+            session.sendLine(makeSetDspJson(eff))
+        }
         onFollowersChanged()
     }
 
     fun applyDspToAllFollowers(dspProvider: (followerIndex: Int) -> DspConfig) {
         val ordered = sessions.values.sortedBy { it.id }
         ordered.forEachIndexed { idx, session ->
-            val norm = dspProvider(idx).normalized()
-            session.dsp = norm
-            session.sendLine(makeSetDspJson(norm))
+            val normBase = dspProvider(idx).normalized()
+            val eff = dspTiltApplier(normBase).normalized()
+            session.baseDsp = normBase
+            session.dsp = eff
+            session.sendLine(makeSetDspJson(eff))
         }
         onFollowersChanged()
     }
+
+    fun getFollowerBaseDsp(nodeId: String): DspConfig? = sessions[nodeId]?.baseDsp
 
     fun getFollowerNodes(): List<NodeUiState> {
         return sessions.values
@@ -287,7 +382,7 @@ class LeaderServer(
     }
 
     fun firstFollowerDsp(): DspConfig? {
-        return sessions.values.minByOrNull { it.id }?.dsp
+        return sessions.values.minByOrNull { it.id }?.baseDsp
     }
 
     private fun runTcpAcceptLoop() {
@@ -323,7 +418,10 @@ class LeaderServer(
         val session = FollowerSession(id = id, ip = ip, socket = socket, writer = writer)
 
         val followerIdx = sessions.size
-        session.dsp = initialFollowerDspProvider(followerIdx).normalized()
+        val baseDsp = initialFollowerDspProvider(followerIdx).normalized()
+        session.baseDsp = baseDsp
+        session.dsp = dspTiltApplier(baseDsp).normalized()
+        session.volume = initialFollowerVolumeProvider().coerceIn(0f, 1f)
         sessions[id] = session
         onFollowersChanged()
 
@@ -396,6 +494,17 @@ class LeaderServer(
                         session.rttMs = reportedRtt.toFloat()
                     }
                 }
+            }
+            "CALIBRATE_ACK" -> {
+                val action = obj.optString("action", "")
+                val leaderEstMs = obj.optLong("leader_est_ms", nowMs())
+                val freqHz = if (obj.has("freq_hz") && !obj.isNull("freq_hz")) {
+                    obj.optInt("freq_hz")
+                } else {
+                    null
+                }
+                onCalibrateAck(session.id, action, leaderEstMs, freqHz)
+                calibrateAckListener?.invoke(session.id, action, leaderEstMs, freqHz)
             }
             else -> {
                 // Ignore unknown message types for SM01 forward compatibility

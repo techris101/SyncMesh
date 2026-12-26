@@ -16,11 +16,12 @@ import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.syncmesh.app.protocol.FRAME_BYTES
-import com.syncmesh.app.protocol.FRAME_MS
-import com.syncmesh.app.protocol.FRAME_SAMPLES
 import com.syncmesh.app.protocol.LEAD_BUFFER_MS
 import com.syncmesh.app.protocol.LeadSourceType
 import com.syncmesh.app.protocol.SAMPLE_RATE
+import com.syncmesh.app.protocol.TX_FRAME_BYTES
+import com.syncmesh.app.protocol.TX_FRAME_MS
+import com.syncmesh.app.protocol.TX_FRAME_SAMPLES
 import com.syncmesh.app.protocol.nowMs
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -127,7 +128,7 @@ class AudioSourceStreamer(
         } catch (_: Throwable) {
         }
 
-        val frameBuf = ByteArray(FRAME_BYTES)
+        val frameBuf = ByteArray(TX_FRAME_BYTES)
         val grooveGen = CalibrationGrooveGenerator()
 
         while (running.get()) {
@@ -195,9 +196,9 @@ class AudioSourceStreamer(
 
             if (!running.get() || !playing.get() || sourceVersion.get() != versionSnapshot) break
 
-            groove.fillFrame(frameBuf)
+            groove.fillFrame(frameBuf, TX_FRAME_SAMPLES)
             val seq = sequenceCounter.incrementAndGet()
-            val playAt = baseLeaderMs + frameIdx * FRAME_MS
+            val playAt = baseLeaderMs + frameIdx * TX_FRAME_MS
             frameIdx++
             onFrameReady(seq, playAt, frameBuf)
         }
@@ -266,9 +267,9 @@ class AudioSourceStreamer(
             var frameIdx = 0L
 
             while (running.get() && playing.get() && sourceVersion.get() == versionSnapshot) {
-                // Decode until we have at least one 20ms 48kHz stereo frame in FIFO
+                // Decode until we have at least one 5 ms sub-MTU 48 kHz stereo frame in FIFO
                 var decodeSteps = 0
-                while (fifo.available() < FRAME_BYTES &&
+                while (fifo.available() < TX_FRAME_BYTES &&
                     decodeSteps < 64 &&
                     running.get() &&
                     playing.get() &&
@@ -346,7 +347,7 @@ class AudioSourceStreamer(
                     }
                 }
 
-                if (fifo.available() < FRAME_BYTES) {
+                if (fifo.available() < TX_FRAME_BYTES) {
                     continue
                 }
 
@@ -362,9 +363,9 @@ class AudioSourceStreamer(
 
                 if (!running.get() || !playing.get() || sourceVersion.get() != versionSnapshot) break
 
-                fifo.readExact(frameBuf, FRAME_BYTES)
+                fifo.readExact(frameBuf, TX_FRAME_BYTES)
                 val seq = sequenceCounter.incrementAndGet()
-                val playAt = baseLeaderMs + frameIdx * FRAME_MS
+                val playAt = baseLeaderMs + frameIdx * TX_FRAME_MS
                 frameIdx++
                 onFrameReady(seq, playAt, frameBuf)
             }
@@ -440,7 +441,7 @@ class AudioSourceStreamer(
             while (running.get() && playing.get() && sourceVersion.get() == versionSnapshot) {
                 var offset = 0
                 var readFailed = false
-                while (offset < FRAME_BYTES &&
+                while (offset < TX_FRAME_BYTES &&
                     running.get() &&
                     playing.get() &&
                     sourceVersion.get() == versionSnapshot
@@ -448,7 +449,7 @@ class AudioSourceStreamer(
                     val read = audioRecord.read(
                         frameBuf,
                         offset,
-                        FRAME_BYTES - offset,
+                        TX_FRAME_BYTES - offset,
                         AudioRecord.READ_BLOCKING
                     )
                     if (read < 0) {
@@ -464,11 +465,11 @@ class AudioSourceStreamer(
                     clearSystemAudioProjection()
                     break
                 }
-                if (offset < FRAME_BYTES) break
+                if (offset < TX_FRAME_BYTES) break
 
                 val expectedNowPlayAt = nowMs() + SYS_AUDIO_LEAD_BUFFER_MS
-                var playAt = baseLeaderMs + frameIdx * FRAME_MS
-                if (abs(expectedNowPlayAt - playAt) > 60L) {
+                var playAt = baseLeaderMs + frameIdx * TX_FRAME_MS
+                if (abs(expectedNowPlayAt - playAt) > 75L) {
                     // Re-anchor smoothly if capture clock drifted or resumed after silence block
                     baseLeaderMs = expectedNowPlayAt
                     frameIdx = 0L
@@ -697,11 +698,11 @@ class AudioSourceStreamer(
             doubleArrayOf(196.0, 246.94, 293.66, 329.63)
         )
 
-        fun fillFrame(outPcm: ByteArray) {
+        fun fillFrame(outPcm: ByteArray, samples: Int = TX_FRAME_SAMPLES) {
             var outIdx = 0
             val twoPiOverFs = 2.0 * PI / SAMPLE_RATE.toDouble()
 
-            for (i in 0 until FRAME_SAMPLES) {
+            for (i in 0 until samples) {
                 val tSec = sampleIndex.toDouble() / SAMPLE_RATE.toDouble()
                 val beatTime = tSec % 0.5 // 120 BPM quarter-note
                 val barIndex = ((tSec / 2.0).toInt()) and 3
@@ -757,7 +758,7 @@ class AudioSourceStreamer(
 
     companion object {
         private const val TAG = "AudioSourceStreamer"
-        private const val FRAME_DURATION_NS = FRAME_MS * 1_000_000L
-        private const val SYS_AUDIO_LEAD_BUFFER_MS = 60L
+        private const val FRAME_DURATION_NS = TX_FRAME_MS * 1_000_000L
+        private const val SYS_AUDIO_LEAD_BUFFER_MS = 120L
     }
 }

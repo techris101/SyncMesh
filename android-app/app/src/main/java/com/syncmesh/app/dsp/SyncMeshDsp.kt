@@ -6,6 +6,7 @@ import com.syncmesh.app.protocol.EQ_Q
 import com.syncmesh.app.protocol.FRAME_SAMPLES
 import com.syncmesh.app.protocol.SAMPLE_RATE
 import com.syncmesh.app.protocol.SyncMeshPresets
+import com.syncmesh.app.protocol.TX_FRAME_SAMPLES
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.PI
@@ -294,6 +295,12 @@ class SyncMeshDsp(
     private val linearRamp = FloatArray(FRAME_SAMPLES) { i ->
         i.toFloat() / (FRAME_SAMPLES - 1).toFloat()
     }
+    private val fadeIn240 = FloatArray(TX_FRAME_SAMPLES) { i ->
+        (0.5 * (1.0 - cos(PI * i.toDouble() / (TX_FRAME_SAMPLES - 1).toDouble()))).toFloat()
+    }
+    private val linearRamp240 = FloatArray(TX_FRAME_SAMPLES) { i ->
+        i.toFloat() / (TX_FRAME_SAMPLES - 1).toFloat()
+    }
 
     init {
         bankA.configure(publishedConfig, sampleRate)
@@ -356,6 +363,13 @@ class SyncMeshDsp(
                     newL[i] = oldL[i] * fOut + newL[i] * fIn
                     newR[i] = oldR[i] * fOut + newR[i] * fIn
                 }
+            } else if (n == TX_FRAME_SAMPLES) {
+                for (i in 0 until n) {
+                    val fIn = fadeIn240[i]
+                    val fOut = 1f - fIn
+                    newL[i] = oldL[i] * fOut + newL[i] * fIn
+                    newR[i] = oldR[i] * fOut + newR[i] * fIn
+                }
             } else {
                 val denom = (n - 1).coerceAtLeast(1).toDouble()
                 for (i in 0 until n) {
@@ -388,12 +402,10 @@ class SyncMeshDsp(
 
         for (i in 0 until n) {
             val gain = if (ramping) {
-                val t = if (n == FRAME_SAMPLES) {
-                    linearRamp[i]
-                } else if (n > 1) {
-                    i.toFloat() / (n - 1).toFloat()
-                } else {
-                    1f
+                val t = when (n) {
+                    FRAME_SAMPLES -> linearRamp[i]
+                    TX_FRAME_SAMPLES -> linearRamp240[i]
+                    else -> if (n > 1) i.toFloat() / (n - 1).toFloat() else 1f
                 }
                 prevVol + volDelta * t
             } else {
