@@ -31,19 +31,27 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           fi
 
-      - name: Bootstrap Gradle wrapper, run unit tests, and assemble debug APK
+      - name: Bootstrap Gradle wrapper, run unit tests, and assemble debug + shrunk release APKs
         working-directory: android-app
         run: |
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
             gradle wrapper --gradle-version 8.7 --distribution-type bin
           fi
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug --no-daemon --stacktrace
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace
 
-      - name: Stage APK artifact
+      - name: Stage APK artifacts
         run: |
+          cp android-app/app/build/outputs/apk/release/app-release.apk SyncMesh.apk
           cp android-app/app/build/outputs/apk/debug/app-debug.apk SyncMesh-debug.apk
-          ls -lh SyncMesh-debug.apk
+          ls -lh SyncMesh.apk SyncMesh-debug.apk
+
+      - name: Upload SyncMesh Release APK (R8 shrunk)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SyncMesh.apk
+          path: SyncMesh.apk
+          if-no-files-found: error
 
       - name: Upload SyncMesh Debug APK
         uses: actions/upload-artifact@v4
