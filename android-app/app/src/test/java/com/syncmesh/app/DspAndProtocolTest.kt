@@ -213,10 +213,12 @@ class DspAndProtocolTest {
         }
         assertTrue("Crossfade step too sharp: $maxStep", maxStep < 0.005f)
 
-        // Limiter check: transparent <= 0.8, strictly bounded < 1.0 for extreme drive
+        // Limiter check: transparent <= 0.8, smooth soft-clip knee at 1.2, ceiling <= 1.0 at extreme drive
         assertEquals(0.75f, SyncMeshDsp.applyLimiter(0.75f, true), 1e-6f)
-        val limited = SyncMeshDsp.applyLimiter(5.0f, true)
-        assertTrue("Limiter output should be in (0.99, 1.0), got $limited", limited > 0.99f && limited < 1.0f)
+        val kneeLimited = SyncMeshDsp.applyLimiter(1.2f, true)
+        assertTrue("Limiter knee output should be in (0.99, 1.0), got $kneeLimited", kneeLimited > 0.99f && kneeLimited < 1.0f)
+        val extremeLimited = SyncMeshDsp.applyLimiter(5.0f, true)
+        assertTrue("Limiter extreme output should stay within ceiling (0.999..1.0], got $extremeLimited", extremeLimited > 0.999f && extremeLimited <= 1.0f)
 
         // Flat PCM16 round-trip check
         val flatDsp = SyncMeshDsp(SyncMeshPresets.flat())
