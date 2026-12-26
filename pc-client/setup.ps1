@@ -91,6 +91,24 @@ if ($SkipFirewall) {
     }
 }
 
+# 5. Create Desktop shortcut icon for one-click launch
+$DesktopDir = [Environment]::GetFolderPath("Desktop")
+$LauncherBat = Join-Path $ScriptDir "launch_syncmesh.bat"
+$IconFile = Join-Path $ScriptDir "syncmesh.ico"
+if ((Test-Path $DesktopDir) -and (Test-Path $LauncherBat)) {
+    $ShortcutPath = Join-Path $DesktopDir "SyncMesh.lnk"
+    $WshShell = New-Object -ComObject WScript.Shell
+    $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+    $Shortcut.TargetPath = $LauncherBat
+    $Shortcut.WorkingDirectory = $ScriptDir
+    if (Test-Path $IconFile) {
+        $Shortcut.IconLocation = "$IconFile,0"
+    }
+    $Shortcut.Description = "Launch SyncMesh PC Client (http://localhost:8765)"
+    $Shortcut.Save()
+    Write-Host "[4/4] Desktop shortcut created at $ShortcutPath" -ForegroundColor Green
+}
+
 Write-Host ""
-Write-Host "Setup complete! Launch SyncMesh PC Client with:" -ForegroundColor Cyan
+Write-Host "Setup complete! Double-click 'SyncMesh' on your Desktop or run:" -ForegroundColor Cyan
 Write-Host "  .\.venv\Scripts\python.exe app.py" -ForegroundColor White
