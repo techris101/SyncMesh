@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SyncMesh</string>
+    <string name="notification_channel_name">SyncMesh Audio Sync</string>
+    <string name="notification_channel_desc">Keeps synchronized multi-speaker audio streaming active in the background</string>
+</resources>
