@@ -380,11 +380,11 @@ class SyncAudioPlayer(
 
     companion object {
         private const val TAG = "SyncAudioPlayer"
-        private const val STALE_THRESHOLD_MS = 25L
-        private const val SCHEDULE_WINDOW_MS = 25L
+        private const val STALE_THRESHOLD_MS = 45L
+        private const val SCHEDULE_WINDOW_MS = 35L
         private const val TARGET_LEAD_MS = 20L
-        private const val GAP_SILENCE_THRESHOLD_MS = 40L
-        private const val MAX_IDLE_SILENCE_FRAMES = 12 // 240 ms before pausing quiet track
+        private const val GAP_SILENCE_THRESHOLD_MS = 50L
+        private const val MAX_IDLE_SILENCE_FRAMES = 15 // 300 ms before pausing quiet track
         private const val MAX_QUEUE_FRAMES = 64
         private const val MAX_POOL_SIZE = 72
     }

@@ -65,6 +65,8 @@ class FollowerClient(
     @Volatile private var targetIp: String = ""
     @Volatile private var targetTcpPort: Int = CONTROL_PORT
     @Volatile private var targetLeaderName: String = ""
+    @Volatile private var tcpConnected: Boolean = false
+    @Volatile private var lastExplicitPauseMs: Long = 0L
     @Volatile private var discoverySocket: DatagramSocket? = null
     @Volatile private var audioRxSocket: DatagramSocket? = null
     @Volatile private var tcpSocket: Socket? = null
@@ -269,13 +271,25 @@ class FollowerClient(
                 sock.receive(datagram)
                 if (unpackAudioHeader(recvBuf, datagram.length, header)) {
                     rxPacketsCounter.incrementAndGet()
-                    audioPlayer.enqueueFrame(
-                        seq = header[0],
-                        playAtLeaderMs = header[1],
-                        srcBytes = recvBuf,
-                        offset = HEADER_SIZE,
-                        length = FRAME_BYTES
-                    )
+                    // Self-heal: if valid SM01 frames arrive from our connected Leader (outside an
+                    // explicit pause cooldown), ensure playback is active even if PLAY_STATE raced.
+                    if (!audioPlayer.isPlaying() &&
+                        tcpConnected &&
+                        clockSync.isSynced &&
+                        (nowMs() - lastExplicitPauseMs) > 1000L
+                    ) {
+                        audioPlayer.setPlaying(true)
+                        callbacks.onPlayStateUpdated(true)
+                    }
+                    if (clockSync.isSynced) {
+                        audioPlayer.enqueueFrame(
+                            seq = header[0],
+                            playAtLeaderMs = header[1],
+                            srcBytes = recvBuf,
+                            offset = HEADER_SIZE,
+                            length = FRAME_BYTES
+                        )
+                    }
                 }
             } catch (_: SocketTimeoutException) {
                 // Periodic wakeup to check udpRxRunning
@@ -327,6 +341,7 @@ class FollowerClient(
                     throw IllegalStateException("Failed to send HELLO")
                 }
 
+                tcpConnected = true
                 callbacks.onConnectionChanged(true, ip, leaderLabel, "Connected to $leaderLabel")
 
                 val sessionAlive = AtomicBoolean(true)
@@ -381,6 +396,7 @@ class FollowerClient(
                 } catch (_: Throwable) {
                 }
                 tcpSocket = null
+                tcpConnected = false
                 audioPlayer.setPlaying(false)
                 clockSync.reset()
                 callbacks.onClockUpdated(false, 0L, 0f)
@@ -432,6 +448,9 @@ class FollowerClient(
             }
             "PLAY_STATE" -> {
                 val playing = obj.optBoolean("playing", false)
+                if (!playing) {
+                    lastExplicitPauseMs = nowMs()
+                }
                 audioPlayer.setPlaying(playing)
                 callbacks.onPlayStateUpdated(playing)
             }

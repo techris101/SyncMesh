@@ -209,6 +209,12 @@ class SyncAudioPlayer:
         self._running: bool = False
         self._stream: Any = None
         self._stream_error: Optional[str] = None
+        self._hw_samplerate: int = SAMPLE_RATE
+        self._hw_blocksize: int = FRAME_SAMPLES
+        self._resample_prev: Optional[np.ndarray] = None
+        self._resample_i0: Optional[np.ndarray] = None
+        self._resample_i1: Optional[np.ndarray] = None
+        self._resample_frac: Optional[np.ndarray] = None
         self._virtual_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -267,29 +273,89 @@ class SyncAudioPlayer:
 
         self.flush()
 
+    def _configure_output_resampler_locked(self, hw_sr: int, hw_blocksize: int) -> None:
+        self._hw_samplerate = int(hw_sr)
+        self._hw_blocksize = int(hw_blocksize)
+        self._resample_prev = np.zeros((1, CHANNELS), dtype=np.float32)
+        if self._hw_samplerate == SAMPLE_RATE and self._hw_blocksize == FRAME_SAMPLES:
+            self._resample_i0 = None
+            self._resample_i1 = None
+            self._resample_frac = None
+        else:
+            # Map output indices [0..hw_blocksize-1] onto padded [prev_last, cur_0..cur_959]
+            # where index 1.0 corresponds to cur_0 and index 960.0 corresponds to cur_959.
+            pos = 1.0 + np.arange(self._hw_blocksize, dtype=np.float64) * (
+                float(FRAME_SAMPLES) / float(self._hw_blocksize)
+            )
+            pos = np.clip(pos, 0.0, float(FRAME_SAMPLES))
+            i0 = np.floor(pos).astype(np.int32)
+            i1 = np.minimum(i0 + 1, FRAME_SAMPLES)
+            frac = (pos - i0).astype(np.float32)[:, np.newaxis]
+            self._resample_i0 = i0
+            self._resample_i1 = i1
+            self._resample_frac = frac
+
     def _open_hw_stream_locked(self) -> None:
         global _ACTIVE_HW_STREAMS
         self._close_hw_stream_locked()
-        try:
-            sd = _get_sounddevice()
-            stream = sd.RawOutputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=FRAME_SAMPLES,
-                device=self._device_id,
-                latency="low",
-                callback=self._audio_callback,
-            )
-            stream.start()
-            self._stream = stream
-            self._stream_error = None
-            with _STREAM_LOCK:
-                _ACTIVE_HW_STREAMS += 1
-        except Exception as exc:
-            self._stream = None
-            self._stream_error = str(exc)
-            logger.warning("Failed to open audio output device %s: %s", self._device_id, exc)
+        sd = _get_sounddevice()
+
+        candidates: List[Tuple[Optional[int], int]] = []
+        dev_id = self._device_id
+        def_sr: Optional[int] = None
+        if dev_id is not None:
+            try:
+                info = sd.query_devices(dev_id)
+                def_sr = int(round(float(info.get("default_samplerate", SAMPLE_RATE))))
+            except Exception:
+                def_sr = None
+
+        # 1. Preferred: selected device at 48kHz (zero resampling)
+        candidates.append((dev_id, SAMPLE_RATE))
+        # 2. Selected device at its native default_samplerate (e.g. 44100 Hz for BT WASAPI speakers)
+        if def_sr is not None and def_sr > 0 and def_sr != SAMPLE_RATE:
+            candidates.append((dev_id, def_sr))
+        if (dev_id, 44100) not in candidates:
+            candidates.append((dev_id, 44100))
+        # 3. Fallback to system default device if selected device failed completely
+        if dev_id is not None:
+            candidates.append((None, SAMPLE_RATE))
+            candidates.append((None, 44100))
+
+        last_exc: Optional[Exception] = None
+        for cand_dev, cand_sr in candidates:
+            blocksize = max(64, int(round(cand_sr * FRAME_MS / 1000.0)))
+            try:
+                self._configure_output_resampler_locked(cand_sr, blocksize)
+                stream = sd.RawOutputStream(
+                    samplerate=cand_sr,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=blocksize,
+                    device=cand_dev,
+                    latency="low",
+                    callback=self._audio_callback,
+                )
+                stream.start()
+                self._stream = stream
+                self._stream_error = None
+                with _STREAM_LOCK:
+                    _ACTIVE_HW_STREAMS += 1
+                if cand_sr != SAMPLE_RATE or cand_dev != dev_id:
+                    logger.info(
+                        "Opened audio output device=%s at %d Hz (blocksize=%d; live 48kHz->%dHz resample active)",
+                        cand_dev,
+                        cand_sr,
+                        blocksize,
+                        cand_sr,
+                    )
+                return
+            except Exception as exc:
+                last_exc = exc
+
+        self._stream = None
+        self._stream_error = str(last_exc) if last_exc else "Failed to open any audio output device"
+        logger.warning("Failed to open audio output device %s: %s", self._device_id, self._stream_error)
 
     def _close_hw_stream_locked(self) -> None:
         global _ACTIVE_HW_STREAMS
@@ -341,6 +407,25 @@ class SyncAudioPlayer:
     def _audio_callback(self, outdata: Any, frames: int, time_info: Any, status: Any) -> None:
         pcm = self.pull_frame(now_ms_float())
         out_len = len(outdata)
+        if self._resample_i0 is not None and self._resample_i1 is not None and self._resample_frac is not None:
+            cur = np.frombuffer(pcm, dtype="<i2").reshape(FRAME_SAMPLES, CHANNELS).astype(np.float32)
+            prev = self._resample_prev if self._resample_prev is not None else np.zeros((1, CHANNELS), dtype=np.float32)
+            padded = np.vstack((prev, cur))
+            self._resample_prev = cur[-1:, :]
+            i0 = self._resample_i0
+            i1 = self._resample_i1
+            frac = self._resample_frac
+            if frames == self._hw_blocksize:
+                interp = padded[i0] * (1.0 - frac) + padded[i1] * frac
+            else:
+                pos = 1.0 + np.arange(frames, dtype=np.float64) * (float(FRAME_SAMPLES) / float(max(1, frames)))
+                pos = np.clip(pos, 0.0, float(FRAME_SAMPLES))
+                fi0 = np.floor(pos).astype(np.int32)
+                fi1 = np.minimum(fi0 + 1, FRAME_SAMPLES)
+                ffrac = (pos - fi0).astype(np.float32)[:, np.newaxis]
+                interp = padded[fi0] * (1.0 - ffrac) + padded[fi1] * ffrac
+            pcm = np.rint(np.clip(interp, -32768.0, 32767.0)).astype("<i2").tobytes()
+
         if len(pcm) == out_len:
             outdata[:] = pcm
         else:
@@ -419,11 +504,11 @@ class SyncAudioPlayer:
 
         pcm_to_play: Optional[bytes] = None
         with self._queue_lock:
-            # 1. Drop stale frames (>25ms past their scheduled local playback instant)
+            # 1. Drop stale frames (>45ms past their scheduled local playback instant)
             while self._heap:
                 play_at_leader_ms = self._heap[0][0]
                 target_local_ms = play_at_leader_ms + offset_ms + delay_ms
-                if target_local_ms < now_val - 25.0:
+                if target_local_ms < now_val - 45.0:
                     heapq.heappop(self._heap)
                     self._dropped_late += 1
                     self._in_stream = False

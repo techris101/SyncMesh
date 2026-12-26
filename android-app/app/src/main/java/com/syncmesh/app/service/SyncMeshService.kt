@@ -160,7 +160,12 @@ object SyncMeshController {
 
             val streamer = AudioSourceStreamer(
                 onFrameReady = { seq, playAtLeaderMs, pcmBytes ->
-                    player.enqueueFrame(seq, playAtLeaderMs, pcmBytes)
+                    // In SYSTEM_AUDIO capture mode, the source app (Spotify/YouTube/etc.) already
+                    // outputs directly to the phone's speaker; replaying locally would create a
+                    // 250ms echo and feedback loop into AudioPlaybackCapture.
+                    if (_state.value.leadSourceType != LeadSourceType.SYSTEM_AUDIO) {
+                        player.enqueueFrame(seq, playAtLeaderMs, pcmBytes)
+                    }
                     server.broadcastAudioFrame(seq, playAtLeaderMs, pcmBytes)
                 },
                 onStatusError = { msg ->

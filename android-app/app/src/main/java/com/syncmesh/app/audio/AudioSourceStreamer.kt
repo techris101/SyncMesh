@@ -434,7 +434,7 @@ class AudioSourceStreamer(
 
             audioRecord.startRecording()
 
-            var baseLeaderMs = nowMs() + LEAD_BUFFER_MS
+            var baseLeaderMs = nowMs() + SYS_AUDIO_LEAD_BUFFER_MS
             var frameIdx = 0L
 
             while (running.get() && playing.get() && sourceVersion.get() == versionSnapshot) {
@@ -466,7 +466,7 @@ class AudioSourceStreamer(
                 }
                 if (offset < FRAME_BYTES) break
 
-                val expectedNowPlayAt = nowMs() + LEAD_BUFFER_MS
+                val expectedNowPlayAt = nowMs() + SYS_AUDIO_LEAD_BUFFER_MS
                 var playAt = baseLeaderMs + frameIdx * FRAME_MS
                 if (abs(expectedNowPlayAt - playAt) > 60L) {
                     // Re-anchor smoothly if capture clock drifted or resumed after silence block
@@ -758,5 +758,6 @@ class AudioSourceStreamer(
     companion object {
         private const val TAG = "AudioSourceStreamer"
         private const val FRAME_DURATION_NS = FRAME_MS * 1_000_000L
+        private const val SYS_AUDIO_LEAD_BUFFER_MS = 60L
     }
 }

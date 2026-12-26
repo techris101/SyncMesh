@@ -30,6 +30,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -52,7 +53,9 @@ class LeaderServer(
         val socket: Socket,
         private val writer: BufferedWriter
     ) {
-        private val writeLock = Any()
+        private val closed = AtomicBoolean(false)
+        private val outboundQueue = LinkedBlockingQueue<String>(256)
+        private val writerThread: Thread
 
         @Volatile var name: String = "Follower ($ip)"
         @Volatile var platform: String = "unknown"
@@ -63,24 +66,61 @@ class LeaderServer(
         @Volatile var dsp: DspConfig = DspConfig()
         @Volatile var rttMs: Float = 0f
 
+        init {
+            writerThread = Thread({
+                try {
+                    while (!closed.get() && !socket.isClosed) {
+                        val line = outboundQueue.take()
+                        if (line === SENTINEL_CLOSE || closed.get()) break
+                        writer.write(line)
+                        writer.write("\n")
+                        writer.flush()
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (t: Throwable) {
+                    if (!closed.get()) {
+                        Log.d(TAG, "TCP write ended for $id ($ip): ${t.message}")
+                    }
+                } finally {
+                    closeQuietly()
+                }
+            }, "SyncMesh-FollowerTx-$id").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+        /**
+         * Non-blocking thread-safe enqueue so UI-thread calls (Play/Pause, DSP, Delay, Volume, Presets)
+         * NEVER trigger NetworkOnMainThreadException on Android.
+         */
         fun sendLine(json: String): Boolean {
-            synchronized(writeLock) {
-                return try {
-                    writer.write(json)
-                    writer.write("\n")
-                    writer.flush()
-                    true
+            if (closed.get() || socket.isClosed) return false
+            if (!outboundQueue.offer(json)) {
+                // Drop oldest queued control message if backpressured so latest DSP/state always wins
+                outboundQueue.poll()
+                return outboundQueue.offer(json)
+            }
+            return true
+        }
+
+        fun closeQuietly() {
+            if (closed.compareAndSet(false, true)) {
+                outboundQueue.clear()
+                outboundQueue.offer(SENTINEL_CLOSE)
+                try {
+                    socket.close()
                 } catch (_: Throwable) {
-                    false
+                }
+                if (Thread.currentThread() !== writerThread) {
+                    writerThread.interrupt()
                 }
             }
         }
 
-        fun closeQuietly() {
-            try {
-                socket.close()
-            } catch (_: Throwable) {
-            }
+        companion object {
+            private val SENTINEL_CLOSE = "__SYNCMESH_CLOSE__"
         }
 
         fun toNodeUiState(): NodeUiState = NodeUiState(

@@ -194,6 +194,7 @@ class FollowerNode:
         self._connected: bool = False
         self._connecting: bool = False
         self._error: Optional[str] = None
+        self._last_explicit_pause_ms: int = 0
         self._tcp_sock: Optional[socket.socket] = None
         self._tcp_send_lock = threading.Lock()
         self._tcp_stop_event = threading.Event()
@@ -448,7 +449,13 @@ class FollowerNode:
                 if unpacked is None:
                     continue
                 seq, play_at_leader_ms, pcm_bytes = unpacked
-                self.player.enqueue_frame(seq, play_at_leader_ms, pcm_bytes)
+                with self._lock:
+                    is_conn = self._connected
+                    last_pause = self._last_explicit_pause_ms
+                if is_conn and self.clock_sync.synced:
+                    if not self.player.playing and (now_ms() - last_pause) > 1000:
+                        self.player.set_playing(True)
+                    self.player.enqueue_frame(seq, play_at_leader_ms, pcm_bytes)
         finally:
             try:
                 sock.close()
@@ -592,7 +599,11 @@ class FollowerNode:
             except (TypeError, ValueError):
                 pass
         elif mtype == "PLAY_STATE":
-            self.player.set_playing(bool(msg.get("playing", False)))
+            playing = bool(msg.get("playing", False))
+            if not playing:
+                with self._lock:
+                    self._last_explicit_pause_ms = now_ms()
+            self.player.set_playing(playing)
         elif mtype == "SET_DSP":
             try:
                 cfg = DspConfig.from_dict(msg)
