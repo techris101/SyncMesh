@@ -3831,7 +3831,13 @@ class _SyncMeshRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/favicon.ico":
-            self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
+            import os
+            ico_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "syncmesh.ico")
+            if os.path.isfile(ico_path):
+                with open(ico_path, "rb") as fh:
+                    self._send_bytes(HTTPStatus.OK, "image/x-icon", fh.read())
+            else:
+                self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"")
             return
 
         if path == "/api/state":
